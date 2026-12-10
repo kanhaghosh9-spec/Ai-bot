@@ -69,3 +69,24 @@ def add_warning(chat_id, user_id):
         """, (chat_id, user_id)).fetchone()
 
     return result[0] if result else 0
+
+def save_user(chat_id, user_id, username):
+    with connect() as db:
+        db.execute("""
+            INSERT INTO known_users(chat_id, user_id, username)
+            VALUES(?, ?, ?)
+            ON CONFLICT(chat_id, user_id)
+            DO UPDATE SET username = excluded.username
+        """, (chat_id, user_id, username.lower() if username else None))
+
+
+def find_user(chat_id, username):
+    username = username.lstrip("@").lower()
+
+    with connect() as db:
+        result = db.execute("""
+            SELECT user_id FROM known_users
+            WHERE chat_id = ? AND LOWER(username) = ?
+        """, (chat_id, username)).fetchone()
+
+    return result[0] if result else None
