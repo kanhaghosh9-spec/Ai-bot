@@ -1,233 +1,132 @@
-import logging
 
-from telegram import Update
+import logging
+import random
+
+from telegram import Update, ChatPermissions
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
     CommandHandler,
+    MessageHandler,
     ContextTypes,
+    filters,
 )
 
 from config import BOT_TOKEN, OWNER_ID
-from database import (
-    init_db,
-    get_setting,
-    set_setting,
-    reset_setting,
-    add_warning,
-)
+import database as db
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
-
-DEFAULT_START = (
-    "Hello {user}! 👋\n\n"
-    "I'm your group management bot. Use /help to see my commands."
-)
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger(__name__)
 
 
-def is_owner(user_id):
-    return user_id == OWNER_ID
-
+# ---------- GENERAL ----------
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    message = get_setting("start_message", DEFAULT_START)
-
-    try:
-        await update.message.reply_text(
-            message.format(user=user.mention_html()),
-            parse_mode=ParseMode.HTML,
-        )
-    except Exception:
-        await update.message.reply_text(
-            "Hello! 👋 Use /help to see my commands."
-        )
-
-
-async def help_command(update: Update, context):
-    text = """
-<b>Bot Commands</b>
-
-/start - Start the bot
-/help - Show help
-/id - Show your ID
-/ping - Check bot status
-
-<b>Owner Commands</b>
-/setstartmassage - Set start message
-/resetstartmassage - Reset start message
-/setplaytext - Save music playing text
-/resetplaytext - Reset playing text
-/setstreamtext - Save streaming text
-/resetstreamtext - Reset streaming text
-/setplaysticker - Save music sticker
-/resetplaysticker - Reset music sticker
-
-<b>Group Moderation</b>
-/ban - Ban replied user
-/unban USER_ID - Unban a user
-/kick - Kick replied user
-/mute - Mute replied user
-/unmute - Unmute replied user
-/warn - Warn replied user
-"""
-    await update.message.reply_text(text, parse_mode="HTML")
-
-
-async def id_command(update: Update, context):
-    user = update.effective_user
-    chat = update.effective_chat
-
+    name = update.effective_user.first_name
     await update.message.reply_text(
-        f"Your ID: <code>{user.id}</code>\n"
-        f"Chat ID: <code>{chat.id}</code>",
-        parse_mode=ParseMode.HTML,
+        f"Hello {name}! 👋\nUse /help to see my commands."
     )
 
 
-async def ping(update: Update, context):
-    await update.message.reply_text("I'm alive! ✅")
+async def help_command(update: Update, context):
+    await update.message.reply_text(
+        "❤️ WAIFU & MARRIAGE\n"
+        "/waifu - Today's Waifu\n"
+        "/marriage - Marry today's Waifu\n"
+        "/divorce - End marriage\n"
+        "/couple - Show couple\n"
+        "/mycouple - Show your marriage\n\n"
+        "🛡 MODERATION (reply, ID or known username)\n"
+        "/ban /unban /kick\n"
+        "/mute /unmute /warn /warnings\n\n"
+        "⚙️ OTHER\n"
+        "/id /ping"
+    )
 
+
+async def ping(update, context):
+    await update.message.reply_text("Online! ✅")
+
+
+async def id_command(update, context):
+    await update.message.reply_text(
+        f"Your ID: {update.effective_user.id}\n"
+        f"Chat ID: {update.effective_chat.id}"
+    )
+
+
+async def track_user(update, context):
+    user = update.effective_user
+    chat = update.effective_chat
+
+    if user and chat and chat.type in ("group", "supergroup"):
+        db.save_member(chat.id, user)
+
+
+# ---------- PERMISSIONS ----------
 
 async def owner_check(update):
     user = update.effective_user
+    if user and user.id == OWNER_ID:
+        return True
 
-    if not user or not is_owner(user.id):
-        await update.message.reply_text("⛔ Owner only command.")
-        return False
-
-    return True
+    await update.message.reply_text("⛔ Bot Owner only.")
+    return False
 
 
-async def set_start_message(update, context):
-    if not await owner_check(update):
-        return
+async def get_target(update, context):
+    message = update.message
+    chat_id = update.effective_chat.id
 
-    if not update.message.reply_to_message:
-        await update.message.reply_text(
-            "Reply to a text message with /setstartmassage"
+    if message.reply_to_message:
+        return message.reply_to_message.from_user.id
+
+    if not context.args:
+        await message.reply_text(
+            "Reply to a user or use a user ID / known @username."
         )
-        return
-
-    text = update.message.reply_to_message.text
-
-    if not text:
-        await update.message.reply_text("Please reply to a text message.")
-        return
-
-    set_setting("start_message", text)
-    await update.message.reply_text("✅ Start message saved!")
-
-
-async def reset_start_message(update, context):
-    if not await owner_check(update):
-        return
-
-    reset_setting("start_message")
-    await update.message.reply_text("✅ Start message reset!")
-
-
-async def save_custom_text(update, context, key):
-    if not await owner_check(update):
-        return
-
-    reply = update.message.reply_to_message
-
-    if not reply or not reply.text:
-        await update.message.reply_text(
-            "Reply to a text message with this command."
-        )
-        return
-
-    set_setting(key, reply.text)
-    await update.message.reply_text("✅ Custom text saved!")
-
-
-async def set_play_text(update, context):
-    await save_custom_text(update, context, "play_text")
-
-
-async def reset_play_text(update, context):
-    if not await owner_check(update):
-        return
-    reset_setting("play_text")
-    await update.message.reply_text("✅ Playing text reset!")
-
-
-async def set_stream_text(update, context):
-    await save_custom_text(update, context, "stream_text")
-
-
-async def reset_stream_text(update, context):
-    if not await owner_check(update):
-        return
-    reset_setting("stream_text")
-    await update.message.reply_text("✅ Streaming text reset!")
-
-
-async def set_play_sticker(update, context):
-    if not await owner_check(update):
-        return
-
-    reply = update.message.reply_to_message
-
-    if not reply or not reply.sticker:
-        await update.message.reply_text(
-            "Reply to a Telegram sticker with /setplaysticker"
-        )
-        return
-
-    set_setting("play_sticker", reply.sticker.file_id)
-    await update.message.reply_text("✅ Music sticker saved!")
-
-
-async def reset_play_sticker(update, context):
-    if not await owner_check(update):
-        return
-    reset_setting("play_sticker")
-    await update.message.reply_text("✅ Music sticker reset!")
-
-
-def replied_user(update):
-    reply = update.message.reply_to_message
-    if not reply:
         return None
-    return reply.from_user
 
+    target = context.args[0]
+
+    if target.startswith("@"):
+        user_id = db.find_member(chat_id, target)
+        if not user_id:
+            await message.reply_text(
+                "Username not found. The user must send a message "
+                "in this group first."
+            )
+        return user_id
+
+    if target.isdigit():
+        return int(target)
+
+    await message.reply_text("Invalid target.")
+    return None
+
+
+# ---------- MODERATION ----------
 
 async def ban(update, context):
     if not await owner_check(update):
         return
-
-    user = replied_user(update)
-    if not user:
-        await update.message.reply_text("Reply to a user's message.")
+    uid = await get_target(update, context)
+    if uid is None:
         return
 
-    await context.bot.ban_chat_member(
-        update.effective_chat.id,
-        user.id,
-    )
+    await context.bot.ban_chat_member(update.effective_chat.id, uid)
     await update.message.reply_text("🚫 User banned.")
 
 
 async def unban(update, context):
     if not await owner_check(update):
         return
-
-    if not context.args or not context.args[0].isdigit():
-        await update.message.reply_text("Usage: /unban USER_ID")
+    uid = await get_target(update, context)
+    if uid is None:
         return
 
-    user_id = int(context.args[0])
-
     await context.bot.unban_chat_member(
-        update.effective_chat.id,
-        user_id,
-        only_if_banned=True,
+        update.effective_chat.id, uid, only_if_banned=True
     )
     await update.message.reply_text("✅ User unbanned.")
 
@@ -235,40 +134,27 @@ async def unban(update, context):
 async def kick(update, context):
     if not await owner_check(update):
         return
-
-    user = replied_user(update)
-    if not user:
-        await update.message.reply_text("Reply to a user's message.")
+    uid = await get_target(update, context)
+    if uid is None:
         return
 
     chat_id = update.effective_chat.id
-
-    await context.bot.ban_chat_member(chat_id, user.id)
-    await context.bot.unban_chat_member(chat_id, user.id)
-
+    await context.bot.ban_chat_member(chat_id, uid)
+    await context.bot.unban_chat_member(chat_id, uid)
     await update.message.reply_text("👢 User removed.")
 
 
 async def mute(update, context):
     if not await owner_check(update):
         return
-
-    user = replied_user(update)
-    if not user:
-        await update.message.reply_text("Reply to a user's message.")
+    uid = await get_target(update, context)
+    if uid is None:
         return
 
     await context.bot.restrict_chat_member(
         update.effective_chat.id,
-        user.id,
-        permissions={
-            "can_send_messages": False,
-            "can_send_audios": False,
-            "can_send_documents": False,
-            "can_send_photos": False,
-            "can_send_videos": False,
-            "can_send_voice_notes": False,
-        },
+        uid,
+        permissions=ChatPermissions.no_permissions(),
     )
     await update.message.reply_text("🔇 User muted.")
 
@@ -276,26 +162,14 @@ async def mute(update, context):
 async def unmute(update, context):
     if not await owner_check(update):
         return
-
-    user = replied_user(update)
-    if not user:
-        await update.message.reply_text("Reply to a user's message.")
+    uid = await get_target(update, context)
+    if uid is None:
         return
 
     await context.bot.restrict_chat_member(
         update.effective_chat.id,
-        user.id,
-        permissions={
-            "can_send_messages": True,
-            "can_send_audios": True,
-            "can_send_documents": True,
-            "can_send_photos": True,
-            "can_send_videos": True,
-            "can_send_voice_notes": True,
-            "can_send_polls": True,
-            "can_send_other_messages": True,
-            "can_add_web_page_previews": True,
-        },
+        uid,
+        permissions=ChatPermissions.all_permissions(),
     )
     await update.message.reply_text("🔊 User unmuted.")
 
@@ -303,51 +177,216 @@ async def unmute(update, context):
 async def warn(update, context):
     if not await owner_check(update):
         return
-
-    user = replied_user(update)
-    if not user:
-        await update.message.reply_text("Reply to a user's message.")
+    uid = await get_target(update, context)
+    if uid is None:
         return
 
-    count = add_warning(update.effective_chat.id, user.id)
+    count = db.add_warning(update.effective_chat.id, uid)
+    await update.message.reply_text(f"⚠️ Warning added. Total: {count}")
+
+
+async def warnings(update, context):
+    uid = await get_target(update, context)
+    if uid is None:
+        return
+
+    # Warning count lookup
+    import sqlite3
+    with sqlite3.connect(db.DB_NAME) as con:
+        row = con.execute(
+            "SELECT count FROM warnings WHERE chat_id=? AND user_id=?",
+            (update.effective_chat.id, uid)
+        ).fetchone()
 
     await update.message.reply_text(
-        f"⚠️ {user.mention_html()} received a warning.\n"
-        f"Total warnings: {count}",
-        parse_mode=ParseMode.HTML,
+        f"⚠️ Warnings: {row[0] if row else 0}"
     )
 
 
+# ---------- WAIFU ----------
+
+async def waifu(update, context):
+    chat_id = update.effective_chat.id
+    user = update.effective_user
+
+    if update.effective_chat.type not in ("group", "supergroup"):
+        await update.message.reply_text("Use /waifu in a group.")
+        return
+
+    db.save_member(chat_id, user)
+
+    married = db.get_married_ids(chat_id)
+    existing = db.get_daily_pair(chat_id, user.id)
+
+    if existing:
+        partner_id = existing
+    else:
+        members = db.get_members(chat_id)
+        candidates = [
+            m["user_id"] for m in members
+            if m["user_id"] != user.id
+            and m["user_id"] not in married
+        ]
+
+        if not candidates:
+            await update.message.reply_text(
+                "Not enough eligible members yet. Ask more members to chat!"
+            )
+            return
+
+        partner_id = random.choice(candidates)
+        db.save_daily_pair(chat_id, user.id, partner_id)
+
+    bond = random.randint(50, 100)
+
+    try:
+        photos = await context.bot.get_user_profile_photos(
+            partner_id, limit=1
+        )
+        caption = (
+            f"💗 Today's Waifu!\n"
+            f"Bond: {bond}%\n"
+            f"User ID: <code>{partner_id}</code>"
+        )
+
+        if photos.total_count:
+            await update.message.reply_photo(
+                photos.photos[0][-1].file_id,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            await update.message.reply_text(
+                caption, parse_mode=ParseMode.HTML
+            )
+    except Exception:
+        await update.message.reply_text(
+            f"💗 Today's Waifu!\n"
+            f"Bond: {bond}%\n"
+            f"User ID: {partner_id}"
+        )
+
+
+# ---------- MARRIAGE ----------
+
+async def marriage(update, context):
+    chat_id = update.effective_chat.id
+    user_id = update.effective_user.id
+
+    if update.effective_chat.type not in ("group", "supergroup"):
+        await update.message.reply_text("Use /marriage in a group.")
+        return
+
+    if db.get_marriage(chat_id, user_id):
+        await update.message.reply_text("You are already married! ❤️")
+        return
+
+    partner_id = db.get_daily_pair(chat_id, user_id)
+
+    if not partner_id:
+        await update.message.reply_text(
+            "Use /waifu first to get today's Waifu!"
+        )
+        return
+
+    if db.get_marriage(chat_id, partner_id):
+        await update.message.reply_text(
+            "This member is already married."
+        )
+        return
+
+    try:
+        db.create_marriage(chat_id, user_id, partner_id)
+    except Exception:
+        await update.message.reply_text(
+            "Marriage could not be saved. One of you may already be married."
+        )
+        return
+
+    await update.message.reply_text(
+        f"💍 Congratulations!\n"
+        f"User {user_id} ❤️ User {partner_id}\n"
+        f"You are now married!"
+    )
+
+
+async def divorce(update, context):
+    chat_id = update.effective_chat.id
+    user_id = update.effective_user.id
+
+    marriage = db.get_marriage(chat_id, user_id)
+    if not marriage:
+        await update.message.reply_text("You are not married.")
+        return
+
+    db.end_marriage(chat_id, user_id)
+    await update.message.reply_text(
+        "💔 Marriage ended. Both members are free again."
+    )
+
+
+async def couple(update, context):
+    chat_id = update.effective_chat.id
+    user_id = update.effective_user.id
+
+    marriage = db.get_marriage(chat_id, user_id)
+    if not marriage:
+        await update.message.reply_text("You are not married yet.")
+        return
+
+    partner_id = (
+        marriage["user2"]
+        if marriage["user1"] == user_id
+        else marriage["user1"]
+    )
+
+    await update.message.reply_text(
+        f"💞 Couple Details\n\n"
+        f"Partner ID: {partner_id}\n"
+        f"Your marriage is active!"
+    )
+
+
+async def mycouple(update, context):
+    await couple(update, context)
+
+
+# ---------- STARTUP ----------
+
 def main():
-    init_db()
+    db.init_db()
 
     app = Application.builder().token(BOT_TOKEN).build()
 
-    commands = [
+    # Track members before command handlers
+    app.add_handler(
+        MessageHandler(filters.ALL, track_user),
+        group=-1
+    )
+
+    handlers = [
         ("start", start),
         ("help", help_command),
-        ("id", id_command),
         ("ping", ping),
-        ("setstartmassage", set_start_message),
-        ("resetstartmassage", reset_start_message),
-        ("setplaytext", set_play_text),
-        ("resetplaytext", reset_play_text),
-        ("setstreamtext", set_stream_text),
-        ("resetstreamtext", reset_stream_text),
-        ("setplaysticker", set_play_sticker),
-        ("resetplaysticker", reset_play_sticker),
+        ("id", id_command),
         ("ban", ban),
         ("unban", unban),
         ("kick", kick),
         ("mute", mute),
         ("unmute", unmute),
         ("warn", warn),
+        ("warnings", warnings),
+        ("waifu", waifu),
+        ("marriage", marriage),
+        ("divorce", divorce),
+        ("couple", couple),
+        ("mycouple", mycouple),
     ]
 
-    for name, callback in commands:
+    for name, callback in handlers:
         app.add_handler(CommandHandler(name, callback))
 
-    print("Bot is starting...")
+    log.info("Bot starting...")
     app.run_polling()
 
 
