@@ -897,16 +897,49 @@ async def unban(update, context):
     except TelegramError as exc: await update.effective_message.reply_text(f"Unban failed: {exc}")
 
 
+
 async def warn(update, context):
     user = await get_target_user(update, context)
+
     if not user:
-        await update.effective_message.reply_text("Reply to a user or provide ID/@username."); return
-    if not await owner_moderation_guard(update, user.id): return
+        await update.effective_message.reply_text(
+            "Reply to a user or provide ID/@username."
+        )
+        return
+
+    if not await owner_moderation_guard(update, user.id):
+        return
+
     reason = " ".join(context.args) or "No reason provided"
+    chat_id = update.effective_chat.id
+
     with connect() as con:
-        con.execute("INSERT INTO warnings VALUES(?,?,?,?)",
-            (update.effective_chat.id, user.id, reason, datetime.now(timezone.utc).isoformat()))
-    await update.effective_message.reply_text(f"⚠️ {user.full_name} warned. Reason: {reason}")
+        con.execute(
+            "INSERT INTO warnings(chat_id,user_id,reason,created_at) VALUES(?,?,?,?)",
+            (chat_id, user.id, reason,
+             datetime.now(timezone.utc).isoformat())
+        )
+
+        count = con.execute(
+            "SELECT COUNT(*) AS total FROM warnings WHERE chat_id=? AND user_id=?",
+            (chat_id, user.id)
+        ).fetchone()["total"]
+
+    if count >= 3:
+        try:
+            await context.bot.ban_chat_member(chat_id, user.id)
+            await update.effective_message.reply_text(
+                f"🚫 {user.full_name} has received {count} warnings and is now banned."
+            )
+        except TelegramError as exc:
+            await update.effective_message.reply_text(
+                f"⚠️ Warning {count} saved, but ban failed: {exc}"
+            )
+    else:
+        await update.effective_message.reply_text(
+            f"⚠️ {user.full_name} warned!\n"
+            f"Warnings: {count}/3\nReason: {reason}"
+        )
 
 
 async def warnings(update, context):
