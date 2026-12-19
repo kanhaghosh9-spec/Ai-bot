@@ -1022,17 +1022,28 @@ COMMANDS = {
 }
 
 
+
+
 def main():
     try:
-    asyncio.get_event_loop()
-except RuntimeError:
-    asyncio.set_event_loop(asyncio.new_event_loop())
+        asyncio.get_event_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
+
     setup_db()
+
     app = Application.builder().token(TOKEN).build()
+
     for name, callback in COMMANDS.items():
         app.add_handler(CommandHandler(name, callback))
-    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, process_message), group=1)
+
+    app.add_handler(
+        MessageHandler(filters.ALL & ~filters.COMMAND, process_message),
+        group=1
+    )
+
     app.add_error_handler(error_handler)
+
     LOG.info("Bot polling started")
     app.run_polling(drop_pending_updates=True)
 
