@@ -1009,24 +1009,51 @@ WAIFU_CHARACTER_POOL = [
 
 
 def fetch_waifu_data():
-    """Fetch a named anime character and their profile image from Jikan."""
-    character_query = random.choice(WAIFU_CHARACTER_POOL)
-    api_url = f"https://api.jikan.moe/v4/characters?q={quote(character_query)}&limit=1"
-    request = Request(api_url, headers={"User-Agent": "AiGroupBot/1.0"})
-    with urlopen(request, timeout=15) as response:
-        payload = json.loads(response.read().decode("utf-8"))
+    """Fetch an anime character and image, retrying temporary Jikan failures."""
+    last_error = None
+    # Jikan applies rate limits; retry with a fresh query and short backoff.
+    for attempt in range(4):
+        character_query = random.choice(WAIFU_CHARACTER_POOL)
+        api_url = (
+            "https://api.jikan.moe/v4/characters"
+            f"?q={quote(character_query)}&limit=1"
+        )
+        request = Request(
+            api_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (compatible; AiGroupBot/1.0)",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with urlopen(request, timeout=20) as response:
+                payload = json.loads(response.read().decode("utf-8"))
 
-    results = payload.get("data") or []
-    if not results:
-        raise ValueError("No character result was returned.")
+            results = payload.get("data") or []
+            if not results:
+                raise ValueError(f"No Jikan result for {character_query!r}")
 
-    character = results[0]
-    name = character.get("name") or character_query
-    images = character.get("images") or {}
-    photo_url = (images.get("webp") or {}).get("image_url") or (images.get("jpg") or {}).get("image_url")
-    if not photo_url or not photo_url.startswith("https://"):
-        raise ValueError("The character profile image is unavailable.")
-    return name, photo_url
+            character = results[0]
+            name = character.get("name") or character_query
+            images = character.get("images") or {}
+            photo_url = (
+                (images.get("webp") or {}).get("large_image_url")
+                or (images.get("webp") or {}).get("image_url")
+                or (images.get("jpg") or {}).get("large_image_url")
+                or (images.get("jpg") or {}).get("image_url")
+            )
+            if not photo_url or not photo_url.startswith("https://"):
+                raise ValueError("Jikan returned no valid HTTPS profile image")
+            return name, photo_url
+        except Exception as exc:
+            last_error = exc
+            LOG.warning(
+                "Waifu API attempt %s/4 failed: %s", attempt + 1, exc
+            )
+            if attempt < 3:
+                time.sleep(2 ** attempt)
+
+    raise RuntimeError(f"Waifu API failed after 4 attempts: {last_error}")
 
 
 async def waifu(update, context):
