@@ -1,0 +1,2413 @@
+"""Telegram group bot - consolidated main.py
+Requires: python-telegram-bot==21.10
+Environment: BOT_TOKEN (required), OWNER_ID (default 7782541493)
+
+Implemented here: basic commands, pinning, purges, filters, blocklists,
+antiflood detection/settings, admin listing/promotion (owner-only), dice,
+kill/economy/protection, tracked name history, owner-only moderation.
+"""
+
+import asyncio
+import html
+import json
+import logging
+import os
+import random
+import re
+import sqlite3
+import time
+
+import httpx
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from telegram import Update, ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.constants import ChatType
+from telegram.error import BadRequest, Forbidden, TelegramError
+from telegram.ext import (
+    Application, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters,
+)
+
+TOKEN = os.getenv("BOT_TOKEN", "").strip()
+OWNER_ID = int(os.getenv("OWNER_ID", "7782541493"))
+DB_PATH = os.getenv("DB_PATH", "bot_data.db")
+LOG = logging.getLogger("groupbot")
+
+if not TOKEN:
+    raise RuntimeError("BOT_TOKEN environment variable is missing")
+
+# ------------------------------- DATABASE -------------------------------
+
+def connect():
+    con = sqlite3.connect(DB_PATH, timeout=20)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode=WAL")
+    return con
+
+
+def setup_db():
+    with connect() as con:
+        con.executescript("""
+        CREATE TABLE IF NOT EXISTS members(
+            chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+            first_name TEXT NOT NULL, username TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(chat_id,user_id));
+        CREATE TABLE IF NOT EXISTS history(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER,
+            user_id INTEGER NOT NULL, first_name TEXT, username TEXT,
+            changed_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS filters_data(
+            chat_id INTEGER NOT NULL, trigger TEXT NOT NULL, reply TEXT NOT NULL,
+            PRIMARY KEY(chat_id,trigger));
+        CREATE TABLE IF NOT EXISTS blocklists(
+            chat_id INTEGER NOT NULL, trigger TEXT NOT NULL, reason TEXT NOT NULL,
+            PRIMARY KEY(chat_id,trigger));
+        CREATE TABLE IF NOT EXISTS settings(
+            chat_id INTEGER NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL,
+            PRIMARY KEY(chat_id,name));
+        CREATE TABLE IF NOT EXISTS economy(
+            chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+            coins INTEGER NOT NULL DEFAULT 0, kills INTEGER NOT NULL DEFAULT 0,
+            protection_until TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(chat_id,user_id));
+        CREATE TABLE IF NOT EXISTS purge_marks(
+            chat_id INTEGER NOT NULL, admin_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL, PRIMARY KEY(chat_id,admin_id));
+        CREATE TABLE IF NOT EXISTS warnings(
+            chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+            reason TEXT NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS marriages(
+            chat_id INTEGER NOT NULL, user1 INTEGER NOT NULL, user2 INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(chat_id, user1, user2));
+        CREATE TABLE IF NOT EXISTS waifu_assignments(
+            user_id INTEGER PRIMARY KEY,
+            waifu_name TEXT NOT NULL,
+            photo_url TEXT NOT NULL,
+            bond INTEGER NOT NULL,
+            assigned_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS group_waifu_assignments(
+            chat_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            waifu_user_id INTEGER NOT NULL,
+            waifu_user_name TEXT NOT NULL,
+            bond INTEGER NOT NULL,
+            assigned_at TEXT NOT NULL,
+            PRIMARY KEY(chat_id, user_id));
+        CREATE TABLE IF NOT EXISTS daily_kill_victims(
+            chat_id INTEGER NOT NULL,
+            victim_id INTEGER NOT NULL,
+            killed_on TEXT NOT NULL,
+            PRIMARY KEY(chat_id, victim_id, killed_on));
+        CREATE TABLE IF NOT EXISTS bot_promoted_admins(
+            chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+            PRIMARY KEY(chat_id,user_id));
+        CREATE TABLE IF NOT EXISTS whispers(
+            token TEXT PRIMARY KEY, chat_id INTEGER NOT NULL,
+            sender_id INTEGER NOT NULL, target_id INTEGER NOT NULL,
+            body TEXT NOT NULL, created_at TEXT NOT NULL);
+        """)
+
+
+def get_setting(chat_id, name, default=""):
+    with connect() as con:
+        row = con.execute("SELECT value FROM settings WHERE chat_id=? AND name=?",
+                          (chat_id, name)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(chat_id, name, value):
+    with connect() as con:
+        con.execute("""INSERT INTO settings(chat_id,name,value) VALUES(?,?,?)
+          ON CONFLICT(chat_id,name) DO UPDATE SET value=excluded.value""",
+                    (chat_id, name, str(value)))
+
+
+def ensure_economy(chat_id, user_id):
+    with connect() as con:
+        con.execute("INSERT OR IGNORE INTO economy(chat_id,user_id) VALUES(?,?)",
+                    (chat_id, user_id))
+
+
+def balance_of(chat_id, user_id):
+    ensure_economy(chat_id, user_id)
+    with connect() as con:
+        row = con.execute("SELECT coins FROM economy WHERE chat_id=? AND user_id=?",
+                          (chat_id, user_id)).fetchone()
+    return row["coins"]
+
+
+def is_owner(user_id):
+    return bool(user_id and user_id == OWNER_ID)
+
+
+# ------------------------------- PERMISSIONS -------------------------------
+
+async def is_group_admin(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id=None):
+    user_id = user_id or update.effective_user.id
+    if is_owner(user_id):
+        return True
+    try:
+        member = await context.bot.get_chat_member(update.effective_chat.id, user_id)
+        return member.status in ("administrator", "creator")
+    except TelegramError:
+        return False
+
+
+async def require_admin(update, context):
+    if await is_group_admin(update, context):
+        return True
+    if get_setting(update.effective_chat.id, "adminerror", "on") == "on":
+        await update.effective_message.reply_text("❌ Only group admins can use this command.")
+    return False
+
+
+async def require_owner(update, context):
+    if is_owner(update.effective_user.id):
+        return True
+    await update.effective_message.reply_text("🔒 This command is reserved for the bot owner.")
+    return False
+
+
+async def target_is_safe(update, target_id):
+    # Moderation commands cannot target the bot or the bot owner.
+    if target_id == update.get_bot().id:
+        await update.effective_message.reply_text("🛡️ I cannot moderate myself.")
+        return False
+    if target_id == OWNER_ID:
+        await update.effective_message.reply_text("🛡️ The bot owner is protected from moderation.")
+        return False
+    return True
+
+
+async def owner_moderation_guard(update, context, target_id=None):
+    # Group admins and the bot owner may moderate regular members.
+    if not await is_group_admin(update, context):
+        await update.effective_message.reply_text("❌ Only group admins and the bot owner can use moderation commands.")
+        return False
+    if target_id is not None:
+        if not await target_is_safe(update, target_id):
+            return False
+        if not is_owner(update.effective_user.id):
+            try:
+                member = await context.bot.get_chat_member(update.effective_chat.id, target_id)
+                if member.status in ("administrator", "creator"):
+                    await update.effective_message.reply_text("🛡️ Admins cannot moderate other group admins or the bot owner.")
+                    return False
+            except TelegramError:
+                await update.effective_message.reply_text("I cannot verify that user in this group.")
+                return False
+    return True
+
+
+# ------------------------------- HELPERS -------------------------------
+
+async def get_target_user(update, context):
+    msg = update.effective_message
+    if msg.reply_to_message and msg.reply_to_message.from_user:
+        return msg.reply_to_message.from_user
+    if not context.args:
+        return None
+    arg = context.args[0]
+    if arg.isdigit():
+        try:
+            return (await context.bot.get_chat_member(update.effective_chat.id, int(arg))).user
+        except TelegramError:
+            return None
+    if arg.startswith("@"):
+        with connect() as con:
+            row = con.execute("SELECT user_id FROM members WHERE chat_id=? AND LOWER(username)=?",
+                              (update.effective_chat.id, arg[1:].lower())).fetchone()
+        if row:
+            try:
+                return (await context.bot.get_chat_member(update.effective_chat.id, row["user_id"])).user
+            except TelegramError:
+                return None
+    return None
+
+
+def parse_duration(value):
+    match = re.fullmatch(r"(\d+)([smhd])", value.lower())
+    if not match:
+        return None
+    return int(match.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[match.group(2)]
+
+
+def parse_yes_no(value):
+    value = value.lower()
+    if value in ("yes", "on"):
+        return "on"
+    if value in ("no", "off"):
+        return "off"
+    return None
+
+
+async def track_user(update, context):
+    user, chat = update.effective_user, update.effective_chat
+    if not user or not chat or user.is_bot:
+        return
+    name, username = user.full_name, user.username or ""
+    now = datetime.now(timezone.utc).isoformat()
+    with connect() as con:
+        old = con.execute("SELECT first_name,username FROM members WHERE chat_id=? AND user_id=?",
+                          (chat.id, user.id)).fetchone()
+        if old and (old["first_name"] != name or old["username"] != username):
+            con.execute("INSERT INTO history(chat_id,user_id,first_name,username,changed_at) VALUES(?,?,?,?,?)",
+                        (chat.id, user.id, old["first_name"], old["username"], now))
+        con.execute("""INSERT INTO members(chat_id,user_id,first_name,username) VALUES(?,?,?,?)
+          ON CONFLICT(chat_id,user_id) DO UPDATE SET first_name=excluded.first_name, username=excluded.username""",
+                    (chat.id, user.id, name, username))
+
+
+async def send_moderation_action(context, chat_id, user_id, action, reason=""):
+    """Moderation engine; caller must have authorized the action."""
+    parts = action.split()
+    mode = parts[0].lower() if parts else ""
+    duration = parse_duration(parts[1]) if len(parts) > 1 else None
+    try:
+        if mode == "ban":
+            await context.bot.ban_chat_member(chat_id, user_id)
+        elif mode == "kick":
+            await context.bot.ban_chat_member(chat_id, user_id)
+            await context.bot.unban_chat_member(chat_id, user_id, only_if_banned=True)
+        elif mode == "mute":
+            await context.bot.restrict_chat_member(chat_id, user_id,
+                ChatPermissions(can_send_messages=False))
+        elif mode == "tban" and duration:
+            await context.bot.ban_chat_member(chat_id, user_id,
+                until_date=datetime.now(timezone.utc) + timedelta(seconds=duration))
+        elif mode == "tmute" and duration:
+            await context.bot.restrict_chat_member(chat_id, user_id,
+                ChatPermissions(can_send_messages=False),
+                until_date=datetime.now(timezone.utc) + timedelta(seconds=duration))
+        elif mode == "warn":
+            with connect() as con:
+                con.execute("INSERT INTO warnings VALUES(?,?,?,?)",
+                    (chat_id, user_id, reason or "No reason", datetime.now(timezone.utc).isoformat()))
+            await context.bot.send_message(chat_id, f"⚠️ User {user_id} warned: {reason or 'No reason'}")
+    except TelegramError as exc:
+        LOG.warning("Moderation action failed: %s", exc)
+
+
+# ------------------------------- BASIC -------------------------------
+
+async def start(update, context):
+    await update.effective_message.reply_text("Hello! I'm online. Use /help to see commands.")
+
+
+async def help_command(update, context):
+    await update.effective_message.reply_text(
+        "📌 PIN: /pinned /pin /permapin /unpin /unpinall /antichannelpin /cleanlinked\\n"
+        "🧹 PURGE: /purge /spurge /del /purgefrom /purgeto /d\\n"
+        "💬 FILTERS: /filter /filters /stop /stopall\\n"
+        "🚫 BLOCKLIST: /addblocklist /rmblocklist /unblocklistall /blocklist /blocklistmode /blocklistdelete /setblocklistreason /resetblocklistreason\\n"
+        "🌊 FLOOD: /flood /setflood /setfloodtimer /floodmode /clearflood\\n"
+        "👮 ADMIN: /promote /demote /demote_all /title /fullpowerpromote /withoutrightspromote /adminlist\\n"
+        "🛡️ MODERATION: /warn /warns /unwarn /mute /tmute /dmute /smute /unmute /ban /dban /sban /unban /kick /skick\\n"
+        "🎮 ECONOMY: /dice /kill /rob /bal /protect /killtop /addcoins\\n"
+        "🌸 SOCIAL: /waifu /marry /divorce /marriages\\n"
+        "👤 HISTORY: /allhistory\\n"
+        "✨ EXTRA: /voice /font /admins /report /owner /id\\n"
+        "💞 FUN: /kiss /hug /slap /punch /bite /murder /love /crush /look /brain /stupid_meter\\n"
+        "🎞️ MEDIA: /setkissmedia /sethugmedia /setslapmedia /setpunchmedia /setbitemedia /setmurdermedia\\n"
+        "Prefixes: / . ! — moderation commands accept reply, @username, or user ID."
+    )
+
+
+async def pinned(update, context):
+    try:
+        chat = await context.bot.get_chat(update.effective_chat.id)
+        msg = chat.pinned_message
+        if not msg:
+            await update.effective_message.reply_text("No pinned message.")
+        else:
+            await update.effective_message.reply_text((msg.text or msg.caption or "Pinned media")[:3500])
+    except TelegramError as exc:
+        await update.effective_message.reply_text(f"Couldn't get pinned message: {exc}")
+
+
+async def pin(update, context):
+    if not await require_admin(update, context): return
+    msg = update.effective_message
+    if not msg.reply_to_message:
+        await msg.reply_text("Reply to a message and use /pin [loud|notify]."); return
+    loud = bool(context.args and context.args[0].lower() in ("loud", "notify"))
+    try:
+        await msg.reply_to_message.pin(disable_notification=not loud)
+        await msg.reply_text("📌 Pinned.")
+    except TelegramError as exc:
+        await msg.reply_text(f"Pin failed: {exc}")
+
+
+async def permapin(update, context):
+    if not await require_admin(update, context): return
+    text = update.effective_message.text.partition(" ")[2].strip()
+    if not text:
+        await update.effective_message.reply_text("Usage: /permapin your message"); return
+    try:
+        sent = await context.bot.send_message(update.effective_chat.id, text)
+        await sent.pin()
+    except TelegramError as exc:
+        await update.effective_message.reply_text(f"Couldn't pin: {exc}")
+
+
+async def unpin(update, context):
+    if not await require_admin(update, context): return
+    msg = update.effective_message
+    try:
+        if msg.reply_to_message:
+            await context.bot.unpin_chat_message(update.effective_chat.id, msg.reply_to_message.message_id)
+        else:
+            await context.bot.unpin_chat_message(update.effective_chat.id)
+        await msg.reply_text("📌 Unpinned.")
+    except TelegramError as exc:
+        await msg.reply_text(f"Unpin failed: {exc}")
+
+
+async def unpinall(update, context):
+    if not await require_admin(update, context): return
+    try:
+        await context.bot.unpin_all_chat_messages(update.effective_chat.id)
+        await update.effective_message.reply_text("All messages unpinned.")
+    except TelegramError as exc:
+        await update.effective_message.reply_text(f"Unpin all failed: {exc}")
+
+
+async def pin_toggle(update, context, key):
+    if not await require_admin(update, context): return
+    chat_id = update.effective_chat.id
+    if not context.args:
+        await update.effective_message.reply_text(f"{key}: {get_setting(chat_id, key, 'off')}"); return
+    value = parse_yes_no(context.args[0])
+    if value is None:
+        await update.effective_message.reply_text("Use yes/no/on/off."); return
+    set_setting(chat_id, key, value)
+    await update.effective_message.reply_text(f"{key} set to {value}.")
+
+
+async def antichannelpin(update, context): await pin_toggle(update, context, "antichannelpin")
+async def cleanlinked(update, context): await pin_toggle(update, context, "cleanlinked")
+
+
+# ------------------------------- PURGES -------------------------------
+
+async def delete_range(context, chat_id, start_id, end_id):
+    if end_id < start_id: return 0
+    deleted = 0
+    # Telegram only permits deletion of recent messages; attempt each ID safely.
+    for mid in range(start_id, end_id + 1):
+        try:
+            await context.bot.delete_message(chat_id, mid)
+            deleted += 1
+        except (BadRequest, Forbidden):
+            pass
+        except TelegramError:
+            pass
+    return deleted
+
+
+async def purge_common(update, context, silent=False):
+    if not await require_admin(update, context): return
+    msg = update.effective_message
+    if not msg.reply_to_message:
+        await msg.reply_text("Reply to the first message to purge."); return
+    start = msg.reply_to_message.message_id
+    if context.args:
+        try:
+            count = int(context.args[0])
+            if count < 1: raise ValueError
+        except ValueError:
+            await msg.reply_text("Usage: /purge or /purge 20"); return
+        end = start + count
+    else:
+        end = msg.message_id - 1
+    deleted = await delete_range(context, update.effective_chat.id, start, end)
+    if not silent:
+        confirmation = await context.bot.send_message(update.effective_chat.id, f"🧹 Deleted {deleted} messages.")
+        context.application.create_task(delete_later(context, update.effective_chat.id, confirmation.message_id))
+
+
+async def delete_later(context, chat_id, message_id):
+    await asyncio.sleep(4)
+    try: await context.bot.delete_message(chat_id, message_id)
+    except TelegramError: pass
+
+
+async def purge(update, context): await purge_common(update, context, False)
+async def spurge(update, context): await purge_common(update, context, True)
+
+
+async def del_command(update, context):
+    if not await require_admin(update, context): return
+    msg = update.effective_message
+    if not msg.reply_to_message:
+        await msg.reply_text("Reply to a message and use /del."); return
+    try:
+        await msg.reply_to_message.delete()
+        await msg.delete()
+    except TelegramError as exc:
+        await msg.reply_text(f"Delete failed: {exc}")
+
+
+async def purgefrom(update, context):
+    if not await require_admin(update, context): return
+    if not update.effective_message.reply_to_message:
+        await update.effective_message.reply_text("Reply to the starting message."); return
+    with connect() as con:
+        con.execute("INSERT OR REPLACE INTO purge_marks VALUES(?,?,?)",
+            (update.effective_chat.id, update.effective_user.id,
+             update.effective_message.reply_to_message.message_id))
+    await update.effective_message.reply_text("Starting message marked.")
+
+
+async def purgeto(update, context):
+    if not await require_admin(update, context): return
+    msg = update.effective_message
+    if not msg.reply_to_message:
+        await msg.reply_text("Reply to the ending message."); return
+    with connect() as con:
+        row = con.execute("SELECT message_id FROM purge_marks WHERE chat_id=? AND admin_id=?",
+            (update.effective_chat.id, update.effective_user.id)).fetchone()
+    if not row:
+        await msg.reply_text("Use /purgefrom first."); return
+    deleted = await delete_range(context, update.effective_chat.id, row["message_id"], msg.reply_to_message.message_id)
+    with connect() as con:
+        con.execute("DELETE FROM purge_marks WHERE chat_id=? AND admin_id=?",
+            (update.effective_chat.id, update.effective_user.id))
+    await msg.reply_text(f"Deleted {deleted} messages.")
+
+
+# ------------------------------- FILTERS -------------------------------
+
+async def filter_add(update, context):
+    if not await require_admin(update, context): return
+    raw = update.effective_message.text.partition(" ")[2].strip()
+    match = re.match(r'^"(.+?)"\s+(.+)$', raw, re.S)
+    if match:
+        trigger, reply = match.groups()
+    else:
+        parts = raw.split(maxsplit=1)
+        if len(parts) != 2:
+            await update.effective_message.reply_text('Usage: /filter hello Hello!\nMultiword: /filter "hello there" Hi!'); return
+        trigger, reply = parts
+    with connect() as con:
+        con.execute("INSERT OR REPLACE INTO filters_data VALUES(?,?,?)",
+            (update.effective_chat.id, trigger.casefold(), reply))
+    await update.effective_message.reply_text(f"Filter added: {trigger}")
+
+
+async def filters_list(update, context):
+    with connect() as con:
+        rows = con.execute("SELECT trigger,reply FROM filters_data WHERE chat_id=? ORDER BY trigger",
+            (update.effective_chat.id,)).fetchall()
+    if not rows:
+        await update.effective_message.reply_text("No filters found."); return
+    await update.effective_message.reply_text("\n".join(f"• {r['trigger']} → {r['reply']}" for r in rows)[:4000])
+
+
+async def filter_stop(update, context):
+    if not await require_admin(update, context): return
+    trigger = " ".join(context.args).strip().strip('"').casefold()
+    if not trigger:
+        await update.effective_message.reply_text("Usage: /stop trigger"); return
+    with connect() as con:
+        con.execute("DELETE FROM filters_data WHERE chat_id=? AND trigger=?", (update.effective_chat.id, trigger))
+    await update.effective_message.reply_text("Filter removed.")
+
+
+async def filter_stopall(update, context):
+    if not await require_admin(update, context): return
+    with connect() as con:
+        con.execute("DELETE FROM filters_data WHERE chat_id=?", (update.effective_chat.id,))
+    await update.effective_message.reply_text("All filters removed.")
+
+
+# ------------------------------- BLOCKLIST -------------------------------
+
+def wildcard_regex(trigger):
+    out, i = "", 0
+    while i < len(trigger):
+        if trigger[i:i+2] == "**": out += r"[\s\S]*"; i += 2
+        elif trigger[i] == "*": out += r"\S*"; i += 1
+        elif trigger[i] == "?": out += r"\S"; i += 1
+        else: out += re.escape(trigger[i]); i += 1
+    return re.compile(out, re.I)
+
+
+async def addblocklist(update, context):
+    if not await require_admin(update, context): return
+    raw = update.effective_message.text.partition(" ")[2].strip()
+    match = re.match(r'^"(.+?)"\s+(.+)$', raw, re.S)
+    if match: trigger, reason = match.groups()
+    else:
+        parts = raw.split(maxsplit=1)
+        if len(parts) != 2:
+            await update.effective_message.reply_text('Usage: /addblocklist word reason\nUse quotes for phrases.'); return
+        trigger, reason = parts
+    with connect() as con:
+        con.execute("INSERT OR REPLACE INTO blocklists VALUES(?,?,?)",
+            (update.effective_chat.id, trigger.casefold(), reason))
+    await update.effective_message.reply_text("Blocklist trigger added.")
+
+
+async def rmblocklist(update, context):
+    if not await require_admin(update, context): return
+    trigger = " ".join(context.args).strip().strip('"').casefold()
+    with connect() as con:
+        con.execute("DELETE FROM blocklists WHERE chat_id=? AND trigger=?", (update.effective_chat.id, trigger))
+    await update.effective_message.reply_text("Blocklist trigger removed.")
+
+
+async def unblocklistall(update, context):
+    if not await require_admin(update, context): return
+    member = await context.bot.get_chat_member(update.effective_chat.id, update.effective_user.id)
+    if member.status != "creator":
+        await update.effective_message.reply_text("Only the group creator can clear all blocklists."); return
+    with connect() as con:
+        con.execute("DELETE FROM blocklists WHERE chat_id=?", (update.effective_chat.id,))
+    await update.effective_message.reply_text("All blocklists removed.")
+
+
+async def blocklist(update, context):
+    with connect() as con:
+        rows = con.execute("SELECT trigger,reason FROM blocklists WHERE chat_id=?", (update.effective_chat.id,)).fetchall()
+    if not rows:
+        await update.effective_message.reply_text("No blocklist triggers."); return
+    await update.effective_message.reply_text("\n".join(f"• {r['trigger']} — {r['reason']}" for r in rows)[:4000])
+
+
+async def blocklistmode(update, context):
+    if not await require_admin(update, context): return
+    allowed = {"nothing", "ban", "mute", "kick", "warn", "tban", "tmute"}
+    if not context.args:
+        await update.effective_message.reply_text("Mode: " + get_setting(update.effective_chat.id, "blocklistmode", "nothing")); return
+    mode = context.args[0].lower()
+    if mode not in allowed:
+        await update.effective_message.reply_text("Choose nothing/ban/mute/kick/warn/tban/tmute."); return
+    duration = context.args[1] if len(context.args) > 1 else ""
+    if mode in ("tban", "tmute") and not parse_duration(duration):
+        await update.effective_message.reply_text("Timed mode needs a duration, e.g. /blocklistmode tmute 1h."); return
+    set_setting(update.effective_chat.id, "blocklistmode", f"{mode} {duration}".strip())
+    await update.effective_message.reply_text("Blocklist mode updated. Automatic moderation remains owner-only.")
+
+
+async def blocklistdelete(update, context):
+    if not await require_admin(update, context): return
+    if not context.args:
+        await update.effective_message.reply_text("Delete: " + get_setting(update.effective_chat.id, "blocklistdelete", "on")); return
+    value = parse_yes_no(context.args[0])
+    if value is None:
+        await update.effective_message.reply_text("Use yes/no/on/off."); return
+    set_setting(update.effective_chat.id, "blocklistdelete", value)
+    await update.effective_message.reply_text("Blocklist deletion setting updated.")
+
+
+async def setblocklistreason(update, context):
+    if not await require_admin(update, context): return
+    reason = update.effective_message.text.partition(" ")[2].strip()
+    if not reason:
+        await update.effective_message.reply_text("Usage: /setblocklistreason reason"); return
+    set_setting(update.effective_chat.id, "blockreason", reason)
+    await update.effective_message.reply_text("Default blocklist reason updated.")
+
+
+async def resetblocklistreason(update, context):
+    if not await require_admin(update, context): return
+    set_setting(update.effective_chat.id, "blockreason", "Blocklist violation")
+    await update.effective_message.reply_text("Default reason reset.")
+
+
+# ------------------------------- ANTIFLOOD -------------------------------
+
+async def flood(update, context):
+    chat = update.effective_chat.id
+    await update.effective_message.reply_text(
+        f"Flood limit: {get_setting(chat, 'flood', 'off')}\n"
+        f"Timed flood: {get_setting(chat, 'floodtimer', 'off')}\n"
+        f"Action: {get_setting(chat, 'floodmode', 'mute 1h')}\n"
+        f"Clear messages: {get_setting(chat, 'clearflood', 'off')}"
+    )
+
+
+async def setflood(update, context):
+    if not await require_admin(update, context): return
+    if not context.args:
+        await update.effective_message.reply_text("Usage: /setflood 7 or /setflood off"); return
+    value = context.args[0].lower()
+    if value in ("off", "no", "0"): value = "off"
+    elif not value.isdigit() or int(value) < 2:
+        await update.effective_message.reply_text("Enter 2 or more, or off."); return
+    set_setting(update.effective_chat.id, "flood", value)
+    await update.effective_message.reply_text(f"Flood limit set to {value}.")
+
+
+async def setfloodtimer(update, context):
+    if not await require_admin(update, context): return
+    if not context.args or context.args[0].lower() in ("off", "no"):
+        set_setting(update.effective_chat.id, "floodtimer", "off")
+        await update.effective_message.reply_text("Timed flood disabled."); return
+    if len(context.args) != 2 or not context.args[0].isdigit() or not parse_duration(context.args[1]):
+        await update.effective_message.reply_text("Usage: /setfloodtimer 10 30s"); return
+    set_setting(update.effective_chat.id, "floodtimer", f"{int(context.args[0])} {parse_duration(context.args[1])}")
+    await update.effective_message.reply_text("Timed flood setting updated.")
+
+
+async def floodmode(update, context):
+    if not await require_admin(update, context): return
+    allowed = {"ban", "mute", "kick", "tban", "tmute"}
+    if not context.args or context.args[0].lower() not in allowed:
+        await update.effective_message.reply_text("Usage: /floodmode ban/mute/kick/tban/tmute [duration]"); return
+    mode = context.args[0].lower()
+    duration = context.args[1] if len(context.args) > 1 else "1h"
+    if mode in ("tban", "tmute") and not parse_duration(duration):
+        await update.effective_message.reply_text("Invalid duration, e.g. 3d."); return
+    set_setting(update.effective_chat.id, "floodmode", f"{mode} {duration}")
+    await update.effective_message.reply_text("Flood action setting updated. Automatic moderation is owner-only.")
+
+
+async def clearflood(update, context):
+    if not await require_admin(update, context): return
+    if not context.args:
+        await update.effective_message.reply_text("Clear flood: " + get_setting(update.effective_chat.id, "clearflood", "off")); return
+    value = parse_yes_no(context.args[0])
+    if value is None:
+        await update.effective_message.reply_text("Use yes/no/on/off."); return
+    set_setting(update.effective_chat.id, "clearflood", value)
+    await update.effective_message.reply_text("Flood deletion setting updated.")
+
+
+# ------------------------------- ADMIN MANAGEMENT -------------------------------
+
+async def promote(update, context):
+    if not await require_owner(update, context): return
+    user = await get_target_user(update, context)
+    if not user:
+        await update.effective_message.reply_text("Reply to a user or provide @username/user ID."); return
+    if not await target_is_safe(update, user.id): return
+    try:
+        await context.bot.promote_chat_member(update.effective_chat.id, user.id,
+            can_manage_chat=True, can_delete_messages=True, can_restrict_members=True,
+            can_invite_users=True, can_pin_messages=True, can_promote_members=False,
+            can_change_info=False, can_manage_video_chats=False, is_anonymous=False)
+        with connect() as con:
+            con.execute("INSERT OR IGNORE INTO bot_promoted_admins(chat_id,user_id) VALUES(?,?)",
+                        (update.effective_chat.id, user.id))
+        await update.effective_message.reply_text("User promoted.")
+    except TelegramError as exc:
+        await update.effective_message.reply_text(f"Promote failed: {exc}")
+
+
+async def demote(update, context):
+    if not await require_owner(update, context): return
+    user = await get_target_user(update, context)
+    if not user:
+        await update.effective_message.reply_text("Reply to a user or provide @username/user ID."); return
+    if not await target_is_safe(update, user.id): return
+    try:
+        await context.bot.promote_chat_member(update.effective_chat.id, user.id,
+            can_manage_chat=False, can_delete_messages=False, can_manage_video_chats=False,
+            can_restrict_members=False, can_promote_members=False, can_change_info=False,
+            can_invite_users=False, can_pin_messages=False, can_post_messages=False,
+            can_edit_messages=False, is_anonymous=False)
+        with connect() as con:
+            con.execute("DELETE FROM bot_promoted_admins WHERE chat_id=? AND user_id=?",
+                        (update.effective_chat.id, user.id))
+        await update.effective_message.reply_text("User demoted.")
+    except TelegramError as exc:
+        await update.effective_message.reply_text(f"Demote failed: {exc}")
+
+
+async def fullpowerpromote(update, context):
+    if not await require_owner(update, context): return
+    user = await get_target_user(update, context)
+    if not user:
+        await update.effective_message.reply_text("Reply to a user or provide @username/user ID."); return
+    if not await target_is_safe(update, user.id): return
+    try:
+        await context.bot.promote_chat_member(update.effective_chat.id, user.id,
+            can_manage_chat=True, can_delete_messages=True, can_restrict_members=True,
+            can_invite_users=True, can_pin_messages=True, can_promote_members=True,
+            can_change_info=True, can_manage_video_chats=True,
+            can_post_stories=True, can_edit_stories=True, can_delete_stories=True,
+            can_manage_direct_messages=True, is_anonymous=False)
+        with connect() as con:
+            con.execute("INSERT OR IGNORE INTO bot_promoted_admins(chat_id,user_id) VALUES(?,?)",
+                        (update.effective_chat.id, user.id))
+        await update.effective_message.reply_text("Full admin rights granted. Remain Anonymous is OFF.")
+    except (TelegramError, TypeError) as exc:
+        await update.effective_message.reply_text(f"Full-power promotion failed: {exc}")
+
+
+async def without_rights_promote(update, context):
+    if not await require_owner(update, context): return
+    user = await get_target_user(update, context)
+    if not user:
+        await update.effective_message.reply_text("Reply to a user or provide @username/user ID."); return
+    if not await target_is_safe(update, user.id): return
+    try:
+        await context.bot.promote_chat_member(update.effective_chat.id, user.id,
+            can_manage_chat=True, can_delete_messages=False, can_restrict_members=False,
+            can_invite_users=False, can_pin_messages=False, can_promote_members=False,
+            can_change_info=False, can_manage_video_chats=False, is_anonymous=False)
+        with connect() as con:
+            con.execute("INSERT OR IGNORE INTO bot_promoted_admins(chat_id,user_id) VALUES(?,?)",
+                        (update.effective_chat.id, user.id))
+        await update.effective_message.reply_text("Promoted with no action rights. Telegram requires the basic manage-chat flag for an admin; all other rights are OFF.")
+    except TelegramError as exc:
+        await update.effective_message.reply_text(f"Promotion failed: {exc}")
+
+
+async def demote_all(update, context):
+    if not await require_owner(update, context): return
+    chat_id = update.effective_chat.id
+    with connect() as con:
+        ids = [r["user_id"] for r in con.execute(
+            "SELECT user_id FROM bot_promoted_admins WHERE chat_id=?", (chat_id,)).fetchall()]
+    done, failed = 0, 0
+    for uid in ids:
+        try:
+            member = await context.bot.get_chat_member(chat_id, uid)
+            if member.status == "administrator":
+                await context.bot.promote_chat_member(chat_id, uid,
+                    can_manage_chat=False, can_delete_messages=False, can_restrict_members=False,
+                    can_invite_users=False, can_pin_messages=False, can_promote_members=False,
+                    can_change_info=False, can_manage_video_chats=False, is_anonymous=False)
+                done += 1
+        except TelegramError:
+            failed += 1
+    with connect() as con:
+        con.execute("DELETE FROM bot_promoted_admins WHERE chat_id=?", (chat_id,))
+    await update.effective_message.reply_text(f"Demoted {done} bot-tracked promoted admin(s). Failed: {failed}.")
+
+
+async def set_title(update, context):
+    if not await require_owner(update, context): return
+    user = await get_target_user(update, context)
+    if not user:
+        await update.effective_message.reply_text("Usage: .title <reply/@username/userid> <title>"); return
+    title = " ".join(context.args[1:] if not update.effective_message.reply_to_message else context.args).strip()
+    if not title:
+        await update.effective_message.reply_text("Add a title after the user. Example: .title @name Captain"); return
+    if not await target_is_safe(update, user.id): return
+    try:
+        await context.bot.set_chat_administrator_custom_title(update.effective_chat.id, user.id, title[:16])
+        await update.effective_message.reply_text("Custom admin title updated.")
+    except TelegramError as exc:
+        await update.effective_message.reply_text(f"Title update failed: {exc}")
+
+
+async def adminlist(update, context):
+    try:
+        admins = await context.bot.get_chat_administrators(update.effective_chat.id)
+        lines = [f"• {html.escape(a.user.full_name)} — <code>{a.user.id}</code>" for a in admins]
+        await update.effective_message.reply_text("👮 Admins:\n" + "\n".join(lines), parse_mode="HTML")
+    except TelegramError as exc:
+        await update.effective_message.reply_text(f"Couldn't get admins: {exc}")
+
+
+async def admincache(update, context):
+    if not await require_admin(update, context): return
+    try:
+        admins = await context.bot.get_chat_administrators(update.effective_chat.id)
+        context.chat_data["admin_cache"] = {a.user.id for a in admins}
+        await update.effective_message.reply_text("Admin cache refreshed.")
+    except TelegramError as exc:
+        await update.effective_message.reply_text(f"Error: {exc}")
+
+
+async def anonadmin(update, context):
+    if not await require_owner(update, context): return
+    if not context.args:
+        await update.effective_message.reply_text("Anonymous admin: " + get_setting(update.effective_chat.id, "anonadmin", "off")); return
+    value = parse_yes_no(context.args[0])
+    if value is None:
+        await update.effective_message.reply_text("Use yes/no/on/off."); return
+    set_setting(update.effective_chat.id, "anonadmin", value)
+    await update.effective_message.reply_text("Setting saved. Anonymous admin identity cannot be verified through Bot API.")
+
+
+async def adminerror(update, context):
+    if not await require_owner(update, context): return
+    if not context.args:
+        await update.effective_message.reply_text("Admin errors: " + get_setting(update.effective_chat.id, "adminerror", "on")); return
+    value = parse_yes_no(context.args[0])
+    if value is None:
+        await update.effective_message.reply_text("Use yes/no/on/off."); return
+    set_setting(update.effective_chat.id, "adminerror", value)
+    await update.effective_message.reply_text("Setting saved.")
+
+
+# ------------------------------- DICE / ECONOMY -------------------------------
+
+async def dice(update, context):
+    await update.effective_message.reply_text(f"🎲 You rolled: {random.randint(0, 6)}")
+
+
+async def is_protected(chat_id, user_id):
+    ensure_economy(chat_id, user_id)
+    with connect() as con:
+        row = con.execute("SELECT protection_until FROM economy WHERE chat_id=? AND user_id=?",
+                          (chat_id, user_id)).fetchone()
+    if not row or not row["protection_until"]: return False
+    try:
+        return datetime.fromisoformat(row["protection_until"]) > datetime.now(timezone.utc)
+    except ValueError:
+        return False
+
+
+def user_tag(user):
+    """Safe Telegram HTML mention for a user."""
+    return f'<a href="tg://user?id={user.id}">{html.escape(user.full_name)}</a>'
+
+
+async def kill(update, context):
+    # In-chat game action: target must be the replied-to group member.
+    chat_id, killer = update.effective_chat.id, update.effective_user
+    msg = update.effective_message
+    if not msg.reply_to_message or not msg.reply_to_message.from_user:
+        await msg.reply_text("Reply to a member's message with /kill to target them.")
+        return
+
+    target = msg.reply_to_message.from_user
+    if target.id == killer.id:
+        await msg.reply_text("You cannot target yourself!")
+        return
+    if target.is_bot:
+        await msg.reply_text("🤖 Bots cannot be targeted.")
+        return
+
+    try:
+        target_member = await context.bot.get_chat_member(chat_id, target.id)
+    except TelegramError:
+        await msg.reply_text("I cannot verify that player in this group.")
+        return
+    if target_member.status in ("left", "kicked"):
+        await msg.reply_text("That player is not in this group.")
+        return
+    if target_member.user.is_bot:
+        await msg.reply_text("🤖 Bots cannot be targeted.")
+        return
+    # Group admins can be targeted in this game. The bot owner is
+    # protected only when /protection is set to on.
+    if target.id == OWNER_ID:
+        if get_setting(chat_id, "owner_protection", "on") == "on":
+            await msg.reply_text("🛡️ Bot owner protection is ON.")
+            return
+    elif await is_protected(chat_id, target.id):
+        await msg.reply_text(f"🛡️ {user_tag(target)} is protected for now!", parse_mode="HTML")
+        return
+
+    # Calendar-day cooldown uses India Standard Time; resets at 12:00 AM IST.
+    ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+    today = ist_now.date().isoformat()
+    with connect() as con:
+        already = con.execute(
+            "SELECT 1 FROM daily_kill_victims WHERE chat_id=? AND victim_id=? AND killed_on=?",
+            (chat_id, target.id, today)
+        ).fetchone()
+        if already:
+            await msg.reply_text("Victim already dead 💀")
+            return
+        con.execute(
+            "INSERT INTO daily_kill_victims(chat_id,victim_id,killed_on) VALUES(?,?,?)",
+            (chat_id, target.id, today)
+        )
+        reward = random.randint(150, 200)
+        con.execute("INSERT OR IGNORE INTO economy(chat_id,user_id) VALUES(?,?)", (chat_id, killer.id))
+        con.execute(
+            "UPDATE economy SET kills=kills+1, coins=coins+? WHERE chat_id=? AND user_id=?",
+            (reward, chat_id, killer.id)
+        )
+
+    await msg.reply_text(
+        f"💀 {user_tag(killer)} knocked out {user_tag(target)}!\n"
+        f"🏆 Reward: +{reward} coins\n💰 Balance: {balance_of(chat_id, killer.id)} coins",
+        parse_mode="HTML"
+    )
+
+
+async def revive(update, context):
+    """Revive today's knocked-out target for 555 coins; must reply to them."""
+    msg = update.effective_message
+    chat_id = update.effective_chat.id
+    reviver = update.effective_user
+    if not msg.reply_to_message or not msg.reply_to_message.from_user:
+        await msg.reply_text("Reply to the knocked-out member's message with /revive.")
+        return
+
+    target = msg.reply_to_message.from_user
+    if target.is_bot or target.id == reviver.id:
+        await msg.reply_text("You must reply to another group member, not yourself or a bot.")
+        return
+
+    today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
+    ensure_economy(chat_id, reviver.id)
+    with connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        dead = con.execute(
+            "SELECT 1 FROM daily_kill_victims WHERE chat_id=? AND victim_id=? AND killed_on=?",
+            (chat_id, target.id, today)
+        ).fetchone()
+        if not dead:
+            con.rollback()
+            await msg.reply_text(f"💚 {user_tag(target)} is not currently knocked out today.", parse_mode="HTML")
+            return
+        row = con.execute(
+            "SELECT coins FROM economy WHERE chat_id=? AND user_id=?",
+            (chat_id, reviver.id)
+        ).fetchone()
+        coins = row["coins"] if row else 0
+        if coins < 555:
+            con.rollback()
+            await msg.reply_text(f"❌ You need 555 coins to revive {user_tag(target)}. Balance: {coins}.", parse_mode="HTML")
+            return
+        con.execute("UPDATE economy SET coins=coins-555 WHERE chat_id=? AND user_id=?", (chat_id, reviver.id))
+        con.execute(
+            "DELETE FROM daily_kill_victims WHERE chat_id=? AND victim_id=? AND killed_on=?",
+            (chat_id, target.id, today)
+        )
+        con.commit()
+
+    await msg.reply_text(
+        f"💚 {user_tag(reviver)} revived {user_tag(target)}!\n"
+        f"🪙 Cost: 555 coins\n💰 Your balance: {balance_of(chat_id, reviver.id)} coins",
+        parse_mode="HTML"
+    )
+
+
+async def rob(update, context):
+    """Steal a random amount from an unprotected replied-to member."""
+    msg = update.effective_message
+    chat_id = update.effective_chat.id
+    robber = update.effective_user
+    if not msg.reply_to_message or not msg.reply_to_message.from_user:
+        await msg.reply_text("Reply to a member's message with /rob.")
+        return
+
+    target = msg.reply_to_message.from_user
+    if target.id == robber.id:
+        await msg.reply_text("You cannot rob yourself.")
+        return
+    if target.is_bot:
+        await msg.reply_text("🤖 Bots cannot be robbed.")
+        return
+    if await is_protected(chat_id, target.id):
+        await msg.reply_text(f"🛡️ {user_tag(target)} is protected and cannot be robbed.", parse_mode="HTML")
+        return
+
+    ensure_economy(chat_id, robber.id)
+    ensure_economy(chat_id, target.id)
+    with connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT coins FROM economy WHERE chat_id=? AND user_id=?", (chat_id, target.id)).fetchone()
+        target_coins = row["coins"] if row else 0
+        if target_coins <= 0:
+            con.rollback()
+            await msg.reply_text(f"💸 {user_tag(target)} has no coins to steal.", parse_mode="HTML")
+            return
+        amount = min(target_coins, random.randint(50, 200))
+        con.execute("UPDATE economy SET coins=coins-? WHERE chat_id=? AND user_id=?", (amount, chat_id, target.id))
+        con.execute("UPDATE economy SET coins=coins+? WHERE chat_id=? AND user_id=?", (amount, chat_id, robber.id))
+        con.commit()
+
+    await msg.reply_text(
+        f"🦹 {user_tag(robber)} robbed {user_tag(target)}!\n"
+        f"💰 Stolen: {amount} coins\n"
+        f"💳 {user_tag(target)}'s remaining balance: {balance_of(chat_id, target.id)} coins",
+        parse_mode="HTML"
+    )
+
+
+async def tax(update, context):
+    if not await require_owner(update, context):
+        return
+    msg = update.effective_message
+    if not msg.reply_to_message or not msg.reply_to_message.from_user:
+        await msg.reply_text("Reply to a member's message: /tax <amount>")
+        return
+    if len(context.args) != 1 or not context.args[0].isdigit() or int(context.args[0]) <= 0:
+        await msg.reply_text("Usage: /tax <positive_amount>")
+        return
+
+    target = msg.reply_to_message.from_user
+    if target.is_bot or target.id == context.bot.id:
+        await msg.reply_text("🤖 Bots cannot be taxed.")
+        return
+    amount = int(context.args[0])
+    chat_id = update.effective_chat.id
+    ensure_economy(chat_id, target.id)
+    with connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT coins FROM economy WHERE chat_id=? AND user_id=?", (chat_id, target.id)).fetchone()
+        current = row["coins"] if row else 0
+        if current < amount:
+            con.rollback()
+            await msg.reply_text(f"❌ {html.escape(target.full_name)} has only {current} coins.", parse_mode="HTML")
+            return
+        con.execute("UPDATE economy SET coins=coins-? WHERE chat_id=? AND user_id=?", (amount, chat_id, target.id))
+        con.commit()
+    await msg.reply_text(
+        f"🧾 Tax collected from {user_tag(target)}: {amount} coins\n"
+        f"💰 Remaining balance: {current - amount} coins",
+        parse_mode="HTML"
+    )
+
+
+async def protection(update, context):
+    """Bot-owner-only switch controlling whether /kill can target the owner."""
+    if not await require_owner(update, context):
+        return
+
+    chat_id = update.effective_chat.id
+    if not context.args:
+        current = get_setting(chat_id, "owner_protection", "on")
+        await update.effective_message.reply_text(
+            f"🛡️ Bot owner protection is {current.upper()}.\\n"
+            "Use /protection on or /protection off."
+        )
+        return
+
+    value = parse_yes_no(context.args[0])
+    if value is None or len(context.args) != 1:
+        await update.effective_message.reply_text("Usage: /protection on OR /protection off")
+        return
+
+    set_setting(chat_id, "owner_protection", value)
+    status = "enabled" if value == "on" else "disabled"
+    await update.effective_message.reply_text(
+        f"🛡️ Bot owner protection {status}. "
+        + ("You cannot be targeted by /kill." if value == "on"
+           else "You can now be targeted by /kill.")
+    )
+
+
+async def protect(update, context):
+    chat_id, user_id = update.effective_chat.id, update.effective_user.id
+    ensure_economy(chat_id, user_id)
+    if await is_protected(chat_id, user_id):
+        await update.effective_message.reply_text("🛡️ You are already protected!"); return
+    with connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT coins FROM economy WHERE chat_id=? AND user_id=?",
+                          (chat_id, user_id)).fetchone()
+        if row["coins"] < 555:
+            con.rollback()
+            await update.effective_message.reply_text(f"You need 555 coins. Your balance: {row['coins']}."); return
+        expires = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
+        con.execute("UPDATE economy SET coins=coins-555, protection_until=? WHERE chat_id=? AND user_id=?",
+                    (expires, chat_id, user_id))
+        con.commit()
+    await update.effective_message.reply_text(
+        f"🛡️ {user_tag(update.effective_user)} activated protection for 24 hours. 555 coins deducted.",
+        parse_mode="HTML"
+    )
+
+
+async def bal(update, context):
+    target = await get_target_user(update, context)
+    user = target or update.effective_user
+    amount = balance_of(update.effective_chat.id, user.id)
+    await update.effective_message.reply_text(f"💰 {user.full_name}: {amount} coins")
+
+
+async def killtop(update, context):
+    with connect() as con:
+        rows = con.execute("SELECT user_id,kills FROM economy WHERE chat_id=? ORDER BY kills DESC LIMIT 10",
+                           (update.effective_chat.id,)).fetchall()
+    if not rows:
+        await update.effective_message.reply_text("No kills recorded yet."); return
+    lines = ["🏆 KILL LEADERBOARD"]
+    for i, row in enumerate(rows, 1):
+        try: name = (await context.bot.get_chat(row["user_id"])).first_name
+        except TelegramError: name = str(row["user_id"])
+        lines.append(f"{i}. {name} — {row['kills']} kills")
+    await update.effective_message.reply_text("\n".join(lines))
+
+
+# ------------------------------- HISTORY -------------------------------
+
+async def allhistory(update, context):
+    target = await get_target_user(update, context)
+    if target: user_id = target.id
+    elif context.args and context.args[0].isdigit(): user_id = int(context.args[0])
+    else: user_id = update.effective_user.id
+    with connect() as con:
+        current = con.execute("SELECT first_name,username FROM members WHERE user_id=? ORDER BY rowid DESC LIMIT 1",
+                              (user_id,)).fetchone()
+        rows = con.execute("SELECT first_name,username,changed_at FROM history WHERE user_id=? ORDER BY id DESC LIMIT 25",
+                           (user_id,)).fetchall()
+    lines = [f"👤 History for ID: {user_id}"]
+    if current: lines.append(f"Current: {current['first_name']} | @{current['username'] or 'none'}")
+    if rows:
+        lines.append("Previous records:")
+        lines.extend(f"• {r['first_name']} | @{r['username'] or 'none'} | {r['changed_at'][:10]}" for r in rows)
+    else: lines.append("No previous changes recorded.")
+    lines.append("\nHistory only covers changes observed after this bot began tracking the user.")
+    await update.effective_message.reply_text("\n".join(lines)[:4000])
+
+
+# ------------------------------- OWNER MODERATION -------------------------------
+
+async def ban(update, context):
+    user = await get_target_user(update, context)
+    if not user:
+        await update.effective_message.reply_text("Reply to a user or provide @username/user ID."); return
+    if not await owner_moderation_guard(update, context, user.id): return
+    try:
+        await context.bot.ban_chat_member(update.effective_chat.id, user.id)
+        await update.effective_message.reply_text("User banned.")
+    except TelegramError as exc: await update.effective_message.reply_text(f"Ban failed: {exc}")
+
+
+async def kick(update, context):
+    user = await get_target_user(update, context)
+    if not user:
+        await update.effective_message.reply_text("Reply to a user or provide @username/user ID."); return
+    if not await owner_moderation_guard(update, context, user.id): return
+    try:
+        await context.bot.ban_chat_member(update.effective_chat.id, user.id)
+        await context.bot.unban_chat_member(update.effective_chat.id, user.id, only_if_banned=True)
+        await update.effective_message.reply_text("User kicked.")
+    except TelegramError as exc: await update.effective_message.reply_text(f"Kick failed: {exc}")
+
+
+async def mute(update, context):
+    user = await get_target_user(update, context)
+    if not user:
+        await update.effective_message.reply_text("Reply to a user or provide @username/user ID."); return
+    if not await owner_moderation_guard(update, context, user.id): return
+    duration = parse_duration(context.args[1]) if context.args and not update.effective_message.reply_to_message and len(context.args)>1 else (parse_duration(context.args[0]) if context.args else None)
+    try:
+        kwargs = {}
+        if duration: kwargs["until_date"] = datetime.now(timezone.utc) + timedelta(seconds=duration)
+        await context.bot.restrict_chat_member(update.effective_chat.id, user.id,
+            ChatPermissions(can_send_messages=False), **kwargs)
+        await update.effective_message.reply_text("User muted" + (f" for {context.args[-1]}." if duration else " permanently."))
+    except TelegramError as exc: await update.effective_message.reply_text(f"Mute failed: {exc}")
+
+
+async def unmute(update, context):
+    user = await get_target_user(update, context)
+    if not user:
+        await update.effective_message.reply_text("Reply to a user or provide @username/user ID."); return
+    if not await owner_moderation_guard(update, context, user.id): return
+    try:
+        await context.bot.restrict_chat_member(update.effective_chat.id, user.id,
+            ChatPermissions(can_send_messages=True, can_send_audios=True,
+                can_send_documents=True, can_send_photos=True, can_send_videos=True,
+                can_send_video_notes=True, can_send_voice_notes=True, can_send_polls=True,
+                can_send_other_messages=True, can_add_web_page_previews=True))
+        await update.effective_message.reply_text("User unmuted.")
+    except TelegramError as exc: await update.effective_message.reply_text(f"Unmute failed: {exc}")
+
+
+async def unban(update, context):
+    user = await get_target_user(update, context)
+    if not user:
+        await update.effective_message.reply_text("Reply to a user or provide @username/user ID."); return
+    if not await owner_moderation_guard(update, context, user.id): return
+    try:
+        await context.bot.unban_chat_member(update.effective_chat.id, user.id, only_if_banned=True)
+        await update.effective_message.reply_text("User unbanned.")
+    except TelegramError as exc: await update.effective_message.reply_text(f"Unban failed: {exc}")
+
+
+async def silent_moderation(update, context, action):
+    msg = update.effective_message
+    user = await get_target_user(update, context)
+    if not user:
+        if msg.reply_to_message and msg.reply_to_message.from_user:
+            user = msg.reply_to_message.from_user
+        else:
+            await msg.reply_text("Reply to a user or provide @username/user ID."); return
+    if not await owner_moderation_guard(update, context, user.id): return
+    try:
+        if action == "sban":
+            await context.bot.ban_chat_member(update.effective_chat.id, user.id)
+        elif action == "skick":
+            await context.bot.ban_chat_member(update.effective_chat.id, user.id)
+            await context.bot.unban_chat_member(update.effective_chat.id, user.id, only_if_banned=True)
+        elif action == "smute":
+            await context.bot.restrict_chat_member(update.effective_chat.id, user.id,
+                ChatPermissions(can_send_messages=False))
+        elif action == "dban":
+            if msg.reply_to_message: await msg.reply_to_message.delete()
+            await context.bot.ban_chat_member(update.effective_chat.id, user.id)
+        elif action == "dmute":
+            duration = parse_duration(context.args[0]) if context.args else None
+            kwargs = {"until_date": datetime.now(timezone.utc)+timedelta(seconds=duration)} if duration else {}
+            if msg.reply_to_message: await msg.reply_to_message.delete()
+            await context.bot.restrict_chat_member(update.effective_chat.id, user.id,
+                ChatPermissions(can_send_messages=False), **kwargs)
+        if action in ("dban", "dmute"):
+            try: await msg.delete()
+            except TelegramError: pass
+    except TelegramError as exc:
+        await msg.reply_text(f"Action failed: {exc}")
+
+
+async def delete_message_command(update, context):
+    msg = update.effective_message
+    if not await require_admin(update, context): return
+    if not msg.reply_to_message:
+        await msg.reply_text("Reply to a message with .d to delete it."); return
+    try:
+        await msg.reply_to_message.delete()
+        await msg.delete()
+    except TelegramError as exc:
+        await msg.reply_text(f"Delete failed: {exc}")
+
+
+async def tmute(update, context):
+    """Temporary mute; accepts reply + duration or username/ID + duration."""
+    user = await get_target_user(update, context)
+    if not user:
+        await update.effective_message.reply_text("Reply to a user or use .tmute @username 30m / .tmute USER_ID 30m.")
+        return
+    if not await owner_moderation_guard(update, context, user.id):
+        return
+    duration_arg = None
+    if update.effective_message.reply_to_message:
+        duration_arg = context.args[0] if context.args else None
+    else:
+        duration_arg = context.args[1] if len(context.args) > 1 else None
+    seconds = parse_duration(duration_arg) if duration_arg else None
+    if not seconds:
+        await update.effective_message.reply_text("Usage: .tmute @username 30m (or reply to a user with .tmute 30m).")
+        return
+    try:
+        until = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+        await context.bot.restrict_chat_member(
+            update.effective_chat.id, user.id,
+            ChatPermissions(can_send_messages=False), until_date=until
+        )
+        await update.effective_message.reply_text(f"⏳ {user.first_name} has been temporarily muted for {duration_arg}.")
+    except TelegramError as exc:
+        await update.effective_message.reply_text(f"Temporary mute failed: {exc}")
+
+
+async def dmute(update, context): await silent_moderation(update, context, "dmute")
+async def dban(update, context): await silent_moderation(update, context, "dban")
+async def sban(update, context): await silent_moderation(update, context, "sban")
+async def smute(update, context): await silent_moderation(update, context, "smute")
+async def skick(update, context): await silent_moderation(update, context, "skick")
+
+
+async def warn(update, context):
+    user = await get_target_user(update, context)
+
+    if not user:
+        await update.effective_message.reply_text(
+            "Reply to a user or provide ID/@username."
+        )
+        return
+
+    if not await owner_moderation_guard(update, context, user.id):
+        return
+
+    reason = " ".join(context.args[1:] if not update.effective_message.reply_to_message and context.args else context.args) or "No reason provided"
+    chat_id = update.effective_chat.id
+
+    with connect() as con:
+        con.execute(
+            "INSERT INTO warnings(chat_id,user_id,reason,created_at) VALUES(?,?,?,?)",
+            (chat_id, user.id, reason,
+             datetime.now(timezone.utc).isoformat())
+        )
+
+        count = con.execute(
+            "SELECT COUNT(*) AS total FROM warnings WHERE chat_id=? AND user_id=?",
+            (chat_id, user.id)
+        ).fetchone()["total"]
+
+    if count >= 3:
+        try:
+            await context.bot.ban_chat_member(chat_id, user.id)
+            await update.effective_message.reply_text(
+                f"🚫 {user.full_name} has received {count} warnings and is now banned."
+            )
+        except TelegramError as exc:
+            await update.effective_message.reply_text(
+                f"⚠️ Warning {count} saved, but ban failed: {exc}"
+            )
+    else:
+        await update.effective_message.reply_text(
+            f"⚠️ {user.full_name} warned!\n"
+            f"Warnings: {count}/3\nReason: {reason}"
+        )
+
+
+async def warnings(update, context):
+    if not await require_admin(update, context): return
+    user = await get_target_user(update, context) or update.effective_user
+    with connect() as con:
+        rows = con.execute("SELECT reason,created_at FROM warnings WHERE chat_id=? AND user_id=? ORDER BY rowid DESC LIMIT 20",
+                           (update.effective_chat.id, user.id)).fetchall()
+    if not rows:
+        await update.effective_message.reply_text("No warnings found."); return
+    await update.effective_message.reply_text("Warnings:\n" + "\n".join(f"• {r['reason']} ({r['created_at'][:10]})" for r in rows))
+
+
+
+async def unwarn(update, context):
+    user = await get_target_user(update, context)
+    if not user:
+        await update.effective_message.reply_text("Reply to a user or provide @username/user ID."); return
+    if not await owner_moderation_guard(update, context, user.id): return
+    with connect() as con:
+        row = con.execute("SELECT rowid FROM warnings WHERE chat_id=? AND user_id=? ORDER BY rowid DESC LIMIT 1",
+                          (update.effective_chat.id, user.id)).fetchone()
+        if row:
+            con.execute("DELETE FROM warnings WHERE rowid=?", (row["rowid"],))
+    await update.effective_message.reply_text("One warning removed." if row else "No warnings to remove.")
+
+
+# ------------------------------- SOCIAL / EXTRA COMMANDS -------------------------------
+
+async def setwaifuimage(update, context):
+    """Owner sets the shared waifu image by replying to a Telegram photo."""
+    if not await require_owner(update, context):
+        return
+
+    message = update.effective_message
+    source = message.reply_to_message
+    if not source or not source.photo:
+        await message.reply_text(
+            "Reply to a photo with /setwaifuimage [name].\n"
+            "Example: reply to your image and send /setwaifuimage Rem"
+        )
+        return
+
+    # Telegram file_id is stored by the bot and can be reused without external APIs.
+    photo_file_id = source.photo[-1].file_id
+    waifu_name = " ".join(context.args).strip() or "Custom Waifu"
+    set_setting(0, "waifu_image", photo_file_id)
+    set_setting(0, "waifu_name", waifu_name)
+
+    # Apply the new shared image/name to existing assignments without resetting
+    # each user's 12-hour timer or bond score.
+    with connect() as con:
+        con.execute(
+            "UPDATE waifu_assignments SET waifu_name=?, photo_url=?",
+            (waifu_name, photo_file_id),
+        )
+
+    await message.reply_text(
+        f"✅ Waifu image saved!\nName: {html.escape(waifu_name)}\n"
+        "All users will now see this image. Their 12-hour timer and bond stay unchanged."
+    )
+
+
+async def waifu(update, context):
+    """Assign a random tracked group member as the caller's waifu for 12 hours."""
+    user = update.effective_user
+    chat = update.effective_chat
+    message = update.effective_message
+
+    if not chat or chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        await message.reply_text("🌸 /waifu command group chat mein use karo.")
+        return
+
+    photo_file_id = get_setting(0, "waifu_image", "")
+    if not photo_file_id:
+        await message.reply_text(
+            "🌸 Waifu image set nahi hai. Owner kisi photo par reply karke /setwaifuimage [name] use kare."
+        )
+        return
+
+    now = datetime.now(timezone.utc)
+    assignment = None
+    with connect() as con:
+        assignment = con.execute(
+            "SELECT waifu_user_id, waifu_user_name, bond, assigned_at "
+            "FROM group_waifu_assignments WHERE chat_id=? AND user_id=?",
+            (chat.id, user.id),
+        ).fetchone()
+
+        if assignment:
+            try:
+                assigned_at = datetime.fromisoformat(assignment["assigned_at"])
+                if assigned_at.tzinfo is None:
+                    assigned_at = assigned_at.replace(tzinfo=timezone.utc)
+                if now - assigned_at >= timedelta(hours=12):
+                    assignment = None
+            except (TypeError, ValueError):
+                assignment = None
+
+        if not assignment:
+            candidates = con.execute(
+                "SELECT user_id, first_name, username FROM members "
+                "WHERE chat_id=? AND user_id<>?",
+                (chat.id, user.id),
+            ).fetchall()
+            if not candidates:
+                await message.reply_text(
+                    "🌸 Abhi group ke aur members ka record nahi mila. Pehle kuch members group mein message bhejein, phir /waifu try karo."
+                )
+                return
+
+            chosen = random.choice(candidates)
+            waifu_user_id = chosen["user_id"]
+            waifu_user_name = chosen["first_name"] or chosen["username"] or "Group Member"
+            bond = random.randint(1, 100)
+            con.execute(
+                """INSERT INTO group_waifu_assignments
+                   (chat_id, user_id, waifu_user_id, waifu_user_name, bond, assigned_at)
+                   VALUES(?,?,?,?,?,?)
+                   ON CONFLICT(chat_id,user_id) DO UPDATE SET
+                   waifu_user_id=excluded.waifu_user_id,
+                   waifu_user_name=excluded.waifu_user_name,
+                   bond=excluded.bond, assigned_at=excluded.assigned_at""",
+                (chat.id, user.id, waifu_user_id, waifu_user_name, bond, now.isoformat()),
+            )
+        else:
+            waifu_user_id = assignment["waifu_user_id"]
+            waifu_user_name = assignment["waifu_user_name"]
+            bond = assignment["bond"]
+
+    caller_tag = f'<a href="tg://user?id={user.id}">{html.escape(user.full_name)}</a>'
+    waifu_tag = f'<a href="tg://user?id={waifu_user_id}">{html.escape(waifu_user_name)}</a>'
+    caption = (
+        f"🌸 {caller_tag}'s waifu today is {waifu_tag}!\n"
+        f"💗 Bond: <b>{bond}/100</b>\n"
+        "⏳ New waifu after 12 hours."
+    )
+    await message.reply_photo(
+        photo=photo_file_id, caption=caption, parse_mode="HTML"
+    )
+
+
+async def marry(update, context):
+    user1 = update.effective_user
+    target = await get_target_user(update, context)
+    if not target:
+        await update.effective_message.reply_text(
+            "Usage: reply to a member with /marry, or use /marry @username."
+        )
+        return
+    if target.id == user1.id:
+        await update.effective_message.reply_text("You cannot marry yourself 😅")
+        return
+    if target.is_bot:
+        await update.effective_message.reply_text("Bots cannot be married.")
+        return
+
+    chat_id = update.effective_chat.id
+    a, b = sorted((user1.id, target.id))
+    with connect() as con:
+        existing = con.execute(
+            "SELECT user1,user2 FROM marriages WHERE chat_id=? AND (user1=? OR user2=? OR user1=? OR user2=?)",
+            (chat_id, user1.id, user1.id, target.id, target.id)
+        ).fetchone()
+        if existing:
+            await update.effective_message.reply_text(
+                "💍 One of these members is already listed in a group marriage."
+            )
+            return
+        con.execute(
+            "INSERT INTO marriages(chat_id,user1,user2,created_at) VALUES(?,?,?,?)",
+            (chat_id, a, b, datetime.now(timezone.utc).isoformat())
+        )
+    await update.effective_message.reply_text(
+        f"💍 {user_tag(user1)} and {user_tag(target)} are now married in this group's fun marriage list!",
+        parse_mode="HTML"
+    )
+
+
+async def divorce(update, context):
+    """End the caller's marriage; optionally reply to their spouse's message."""
+    msg = update.effective_message
+    chat_id = update.effective_chat.id
+    caller = update.effective_user
+    spouse = msg.reply_to_message.from_user if msg.reply_to_message else None
+
+    with connect() as con:
+        if spouse:
+            if spouse.id == caller.id or spouse.is_bot:
+                await msg.reply_text("Reply to your spouse's message to divorce.")
+                return
+            a, b = sorted((caller.id, spouse.id))
+            row = con.execute(
+                "SELECT user1,user2 FROM marriages WHERE chat_id=? AND user1=? AND user2=?",
+                (chat_id, a, b)
+            ).fetchone()
+        else:
+            row = con.execute(
+                "SELECT user1,user2 FROM marriages WHERE chat_id=? AND (user1=? OR user2=?)",
+                (chat_id, caller.id, caller.id)
+            ).fetchone()
+
+        if not row:
+            await msg.reply_text("💔 No matching marriage found. Reply to your spouse with /divorce, or use /divorce to end your own marriage.")
+            return
+        a, b = row["user1"], row["user2"]
+        con.execute("DELETE FROM marriages WHERE chat_id=? AND user1=? AND user2=?", (chat_id, a, b))
+
+    spouse_id = b if a == caller.id else a
+    try:
+        spouse_user = await context.bot.get_chat(spouse_id)
+        spouse_tag = user_tag(spouse_user)
+    except TelegramError:
+        spouse_tag = f'<a href="tg://user?id={spouse_id}">your spouse</a>'
+    await msg.reply_text(
+        f"💔 {user_tag(caller)} and {spouse_tag} are no longer married in this group's list.",
+        parse_mode="HTML"
+    )
+
+
+async def marriages(update, context):
+    chat_id = update.effective_chat.id
+    with connect() as con:
+        rows = con.execute(
+            "SELECT user1,user2,created_at FROM marriages WHERE chat_id=? ORDER BY created_at DESC LIMIT 50",
+            (chat_id,)
+        ).fetchall()
+    if not rows:
+        await update.effective_message.reply_text("💍 No marriages recorded in this group yet.")
+        return
+
+    lines = ["💍 **Group Marriages**"]
+    for row in rows:
+        names = []
+        for uid in (row["user1"], row["user2"]):
+            with connect() as con:
+                member = con.execute(
+                    "SELECT first_name,username FROM members WHERE chat_id=? AND user_id=?",
+                    (chat_id, uid)
+                ).fetchone()
+            if member:
+                names.append("@" + member["username"] if member["username"] else member["first_name"])
+            else:
+                names.append(f"User {uid}")
+        lines.append(f"• {names[0]} ❤️ {names[1]}")
+    await update.effective_message.reply_text("\n".join(lines))
+
+
+async def addcoins(update, context):
+    if not await require_owner(update, context):
+        return
+
+    target = await get_target_user(update, context)
+    amount_arg = None
+    if update.effective_message.reply_to_message:
+        if context.args:
+            amount_arg = context.args[0]
+    elif len(context.args) >= 2:
+        amount_arg = context.args[1]
+
+    if not target or not amount_arg or not amount_arg.isdigit():
+        await update.effective_message.reply_text(
+            "Usage: reply to a user with /addcoins AMOUNT, or /addcoins USER_ID AMOUNT."
+        )
+        return
+
+    amount = int(amount_arg)
+    if amount <= 0 or amount > 1_000_000_000:
+        await update.effective_message.reply_text("Amount must be between 1 and 1,000,000,000.")
+        return
+
+    chat_id = update.effective_chat.id
+    ensure_economy(chat_id, target.id)
+    with connect() as con:
+        con.execute(
+            "UPDATE economy SET coins=coins+? WHERE chat_id=? AND user_id=?",
+            (amount, chat_id, target.id)
+        )
+    await update.effective_message.reply_text(
+        f"💰 Added {amount} coins to {target.full_name}. New balance: {balance_of(chat_id, target.id)}."
+    )
+
+
+# ------------------------------- AI MENTION REPLIES -------------------------------
+
+AI_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+AI_MODEL = os.getenv("AI_MODEL", "llama-3.3-70b-versatile").strip()
+AI_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
+
+AI_SYSTEM_PROMPT = (
+    "You are a witty, context-aware Telegram group member. Reply naturally to the "
+    "user's exact message and recent conversation. Understand Hindi, Hinglish, and "
+    "English. You may use playful humour, clever roasting, light teasing, and mild "
+    "cheeky humour, but never explicit sexual content, threats, hateful abuse, or "
+    "targeted harassment. If the user is serious, upset, asking a real question, "
+    "or discussing something sensitive, respond helpfully and respectfully instead "
+    "of roasting. Do not claim to be human. Keep replies concise, specific, and "
+    "non-repetitive. Do not invent facts. Reply in the language the user used."
+)
+
+def message_mentions_bot(msg, bot_id, bot_username):
+    """Only trigger on an explicit bot mention or a reply to the bot."""
+    if msg.reply_to_message and msg.reply_to_message.from_user:
+        if msg.reply_to_message.from_user.id == bot_id:
+            return True
+    entities = list(msg.entities or []) + list(msg.caption_entities or [])
+    for entity in entities:
+        if entity.type == "mention" and bot_username:
+            raw = (msg.text or msg.caption or "")[entity.offset:entity.offset + entity.length]
+            if raw.lstrip("@").casefold() == bot_username.casefold():
+                return True
+        if entity.type == "text_mention" and entity.user and entity.user.id == bot_id:
+            return True
+    return False
+
+async def ai_reply(update, context, user_text):
+    if not AI_API_KEY:
+        await update.effective_message.reply_text(
+            "🤖 AI replies are not configured yet. Owner: add GROQ_API_KEY to the hosting environment."
+        )
+        return
+    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
+    histories = context.application.bot_data.setdefault("ai_histories", {})
+    history_key = (chat.id, user.id)
+    history = histories.setdefault(history_key, [])
+    context_text = ""
+    replied = msg.reply_to_message
+    if replied and replied.from_user and replied.from_user.id != context.bot.id:
+        replied_text = replied.text or replied.caption or ""
+        if replied_text:
+            context_text = f"Message being replied to: {replied_text[:1200]}\n"
+    user_content = context_text + f"{user.full_name}: {user_text[:2500]}"
+    messages = [{"role": "system", "content": AI_SYSTEM_PROMPT}]
+    messages.extend(history[-8:])
+    messages.append({"role": "user", "content": user_content})
+    try:
+        async with httpx.AsyncClient(timeout=35.0) as client:
+            response = await client.post(
+                AI_ENDPOINT,
+                headers={"Authorization": f"Bearer {AI_API_KEY}", "Content-Type": "application/json"},
+                json={"model": AI_MODEL, "messages": messages, "temperature": 0.85, "max_tokens": 220},
+            )
+            if response.is_error:
+                # Log Groq's response body (without request headers/API key) so
+                # hosting-side 404/401/400 errors can be diagnosed accurately.
+                LOG.warning(
+                    "Groq API returned HTTP %s. Response body: %s",
+                    response.status_code, response.text[:1200]
+                )
+                response.raise_for_status()
+            answer = response.json()["choices"][0]["message"]["content"].strip()
+        if not answer:
+            raise ValueError("AI returned an empty response")
+        history.extend([{"role": "user", "content": user_content}, {"role": "assistant", "content": answer}])
+        histories[history_key] = history[-12:]
+        await msg.reply_text(answer[:4000])
+    except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
+        LOG.warning("AI reply failed: %s", exc)
+        await msg.reply_text("😵 AI ka reply abhi nahi aa paaya. Thodi der baad try karo.")
+
+
+
+
+# ------------------------------- EXTRA COMMANDS -------------------------------
+
+FONT_MAPS = [
+    str.maketrans("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                  "𝖺𝖻𝖼𝖽𝖾𝖿𝗀𝗁𝗂𝗃𝗄𝗅𝗆𝗇𝗈𝗉𝗊𝗋𝗌𝗍𝗎𝗏𝗐𝗑𝗒𝗓𝖠𝖡𝖢𝖣𝖤𝖥𝖦𝖧𝖨𝖩𝖪𝖫𝖬𝖭𝖮𝖯𝖰𝖱𝖲𝖳𝖴𝖵𝖶𝖷𝖸𝖹"),
+    str.maketrans("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                  "𝓪𝓫𝓬𝓭𝓮𝓯𝓰𝓱𝓲𝓳𝓴𝓵𝓶𝓷𝓸𝓹𝓺𝓻𝓼𝓽𝓾𝓿𝔀𝔁𝔂𝔃𝓐𝓑𝓒𝓓𝓔𝓕𝓖𝓗𝓘𝓙𝓚𝓛𝓜𝓝𝓞𝓟𝓠𝓡𝓢𝓣𝓤𝓥𝓦𝓧𝓨𝓩"),
+    str.maketrans("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                  "ａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ"),
+    str.maketrans("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                  "ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖᑫʳˢᵗᵘᵛʷˣʸᶻᴬᴮᶜᴰᴱᶠᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾQᴿˢᵀᵁⱽᵂˣʸᶻ"),
+]
+
+async def font_command(update, context):
+    msg = update.effective_message
+    raw = msg.text.partition(" ")[2].strip()
+    parts = raw.split(maxsplit=1)
+    if len(parts) != 2 or not parts[0].isdigit() or not 1 <= int(parts[0]) <= 4:
+        await msg.reply_text("Usage: /font 1/2/3/4 your text")
+        return
+    await msg.reply_text(parts[1].translate(FONT_MAPS[int(parts[0])-1]))
+
+async def voice_command(update, context):
+    msg = update.effective_message
+    source = msg.reply_to_message
+    text_value = " ".join(context.args).strip() or ((source.text or source.caption or "") if source else "")
+    if not text_value:
+        await msg.reply_text("Reply to text with /voice, or use /voice your text.")
+        return
+    try:
+        from gtts import gTTS
+        import io
+        audio = io.BytesIO()
+        gTTS(text_value[:3500], lang="en").write_to_fp(audio)
+        audio.seek(0)
+        await msg.reply_voice(voice=audio, filename="voice.mp3")
+    except Exception as exc:
+        LOG.warning("TTS failed: %s", exc)
+        await msg.reply_text("Voice service unavailable. Install gTTS and check hosting internet access.")
+
+async def translate_command(update, context):
+    msg = update.effective_message
+    target_lang = context.args[0].lower() if context.args else ""
+    source = msg.reply_to_message
+    text_value = " ".join(context.args[1:]).strip() or ((source.text or source.caption or "") if source else "")
+    if not target_lang or not text_value:
+        await msg.reply_text("Usage: reply to text with /tr hi, or /tr hi text to translate.")
+        return
+    try:
+        from deep_translator import GoogleTranslator
+        translated = await asyncio.to_thread(GoogleTranslator(source="auto", target=target_lang).translate, text_value[:4500])
+        await msg.reply_text(translated[:4000])
+    except Exception as exc:
+        LOG.warning("Translation failed: %s", exc)
+        await msg.reply_text("Translation failed. Check the language code (e.g. en, hi, fr, es) and try again.")
+
+async def quote_command(update, context):
+    msg = update.effective_message
+    target = msg.reply_to_message
+    if not target:
+        await msg.reply_text("Reply to someone's message with /q. Use /q r or /q reply to show the original message.")
+        return
+
+    if context.args and context.args[0].lower() in ("r", "reply"):
+        body = target.text or target.caption or "[Media message]"
+        sender_name = target.from_user.full_name if target.from_user else (
+            target.sender_chat.title if target.sender_chat else "Unknown"
+        )
+        await msg.reply_text(f"↪️ {sender_name}:\n{body[:3500]}")
+        return
+
+    # Render a profile-and-name quote card as a Telegram static WEBP sticker.
+    try:
+        import io
+        import math
+        from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+        W = H = 512
+        canvas = Image.new("RGB", (W, H), (25, 18, 39))
+        pixels = canvas.load()
+
+        # Purple gradient background.
+        for y in range(H):
+            for x in range(W):
+                t = (x + y) / (W + H)
+                pixels[x, y] = (
+                    int(39 + 48 * t),
+                    int(25 + 20 * t),
+                    int(57 + 70 * t),
+                )
+
+        draw = ImageDraw.Draw(canvas)
+        # Soft decorative snowflakes / sparkles.
+        for cx, cy, radius in [
+            (54, 62, 17), (444, 74, 20), (465, 286, 14),
+            (62, 420, 13), (350, 455, 18), (270, 48, 10),
+            (250, 350, 12), (115, 300, 9)
+        ]:
+            for angle in range(0, 180, 60):
+                a = math.radians(angle)
+                dx, dy = math.cos(a) * radius, math.sin(a) * radius
+                draw.line((cx-dx, cy-dy, cx+dx, cy+dy), fill=(157, 139, 178), width=3)
+            draw.ellipse((cx-3, cy-3, cx+3, cy+3), fill=(205, 190, 218))
+
+        try:
+            title_font = ImageFont.truetype("DejaVuSans-Bold.ttf", 29)
+            body_font = ImageFont.truetype("DejaVuSans.ttf", 25)
+            small_font = ImageFont.truetype("DejaVuSans.ttf", 17)
+        except OSError:
+            title_font = body_font = small_font = ImageFont.load_default()
+
+        sender = target.from_user
+        sender_name = sender.full_name if sender else (
+            target.sender_chat.title if target.sender_chat else "Unknown"
+        )
+        sender_name = sender_name[:28]
+
+        # Main quote panel.
+        panel = Image.new("RGBA", (440, 330), (48, 36, 58, 235))
+        panel_draw = ImageDraw.Draw(panel)
+        panel_draw.rounded_rectangle((0, 0, 439, 329), radius=34, fill=(48, 36, 58, 238))
+        panel_draw.rounded_rectangle((0, 0, 11, 329), radius=5, fill=(245, 240, 250, 255))
+        canvas_rgba = canvas.convert("RGBA")
+        canvas_rgba.alpha_composite(panel, (36, 112))
+        canvas = canvas_rgba.convert("RGB")
+        draw = ImageDraw.Draw(canvas)
+
+        # Fetch the replied-to user's Telegram profile photo when available.
+        avatar = None
+        if sender:
+            try:
+                photos = await context.bot.get_user_profile_photos(sender.id, limit=1)
+                if photos.total_count and photos.photos:
+                    photo_file = await context.bot.get_file(photos.photos[0][-1].file_id)
+                    avatar_bytes = io.BytesIO()
+                    await photo_file.download_to_memory(avatar_bytes)
+                    avatar_bytes.seek(0)
+                    avatar = Image.open(avatar_bytes).convert("RGB")
+            except Exception as avatar_error:
+                LOG.info("Could not fetch quote avatar: %s", avatar_error)
+
+        avatar_size = 82
+        if avatar:
+            avatar = ImageOps.fit(avatar, (avatar_size, avatar_size), centering=(0.5, 0.35))
+        else:
+            avatar = Image.new("RGB", (avatar_size, avatar_size), (112, 88, 143))
+            ad = ImageDraw.Draw(avatar)
+            initials = "".join(part[0] for part in sender_name.split()[:2]).upper() or "?"
+            try:
+                initials_font = ImageFont.truetype("DejaVuSans-Bold.ttf", 30)
+            except OSError:
+                initials_font = ImageFont.load_default()
+            bb = ad.textbbox((0, 0), initials, font=initials_font)
+            ad.text(((avatar_size-(bb[2]-bb[0]))//2, (avatar_size-(bb[3]-bb[1]))//2-2),
+                    initials, font=initials_font, fill=(255, 255, 255))
+
+        # Circular avatar with a light border.
+        mask = Image.new("L", (avatar_size, avatar_size), 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, avatar_size-1, avatar_size-1), fill=255)
+        canvas.paste(avatar, (57, 137), mask)
+        draw = ImageDraw.Draw(canvas)
+        draw.ellipse((55, 135, 141, 221), outline=(238, 225, 250), width=4)
+
+        # Name line.
+        name_x = 157
+        name_y = 157
+        max_name_width = 285
+        while draw.textbbox((0, 0), sender_name, font=title_font)[2] > max_name_width:
+            if title_font.size <= 16:
+                break
+            title_font = ImageFont.truetype("DejaVuSans-Bold.ttf", title_font.size - 1)
+        draw.text((name_x, name_y), sender_name, font=title_font, fill=(220, 244, 168))
+        draw.text((name_x, name_y + 43), "♡", font=title_font, fill=(210, 198, 220))
+
+        # Quote text.
+        quote_text = (target.text or target.caption or "").strip()
+        if not quote_text:
+            if target.photo:
+                quote_text = "📷 Photo"
+            elif target.video:
+                quote_text = "🎬 Video"
+            elif target.animation:
+                quote_text = "GIF"
+            elif target.voice:
+                quote_text = "🎤 Voice message"
+            elif target.sticker:
+                quote_text = "✨ Sticker"
+            else:
+                quote_text = "✨"
+
+        quote_text = quote_text[:420]
+        max_width = 365
+        wrapped = []
+        current = ""
+        for word in quote_text.split():
+            trial = (current + " " + word).strip()
+            if draw.textbbox((0, 0), trial, font=body_font)[2] <= max_width or not current:
+                current = trial
+            else:
+                wrapped.append(current)
+                current = word
+        if current:
+            wrapped.append(current)
+
+        # Fit longer messages into the card.
+        while len(wrapped) > 6 and body_font.size > 16:
+            body_font = ImageFont.truetype("DejaVuSans.ttf", body_font.size - 1)
+            wrapped = []
+            current = ""
+            for word in quote_text.split():
+                trial = (current + " " + word).strip()
+                if draw.textbbox((0, 0), trial, font=body_font)[2] <= max_width or not current:
+                    current = trial
+                else:
+                    wrapped.append(current)
+                    current = word
+            if current:
+                wrapped.append(current)
+        wrapped = wrapped[:6]
+
+        y = 257
+        for line in wrapped:
+            draw.text((76, y), line, font=body_font, fill=(250, 246, 252))
+            y += max(29, body_font.size + 7)
+
+        draw.text((76, 405), "❝", font=title_font, fill=(192, 171, 207))
+        draw.text((76, 452), "QUOTED MESSAGE", font=small_font, fill=(195, 180, 207))
+
+        sticker = io.BytesIO()
+        canvas.save(sticker, format="WEBP", quality=88, method=6)
+        sticker.seek(0)
+        await msg.reply_sticker(sticker, connect_timeout=20, read_timeout=20)
+    except Exception as exc:
+        LOG.warning("Quote sticker render failed: %s", exc)
+        body = target.text or target.caption
+        sender_name = target.from_user.full_name if target.from_user else "User"
+        if body:
+            await msg.reply_text(f"❝ {sender_name} ❞\n{body[:3500]}")
+        else:
+            await msg.reply_text("Couldn't create the quote sticker for this message. Try /q r to show the original message.")
+
+async def admins_command(update, context):
+    admins = await context.bot.get_chat_administrators(update.effective_chat.id)
+    lines = ["👮 Group admins:"]
+    for a in admins:
+        lines.append(f"• {html.escape(a.user.full_name)} — <code>{a.user.id}</code>")
+    await update.effective_message.reply_text("\n".join(lines), parse_mode="HTML")
+
+async def report_command(update, context):
+    msg = update.effective_message
+    target = msg.reply_to_message.from_user if msg.reply_to_message else None
+    if not target:
+        await msg.reply_text("Reply to the user's message with /report [reason].")
+        return
+    reason = " ".join(context.args[1:] if not update.effective_message.reply_to_message and context.args else context.args) or "No reason provided"
+    report_text = (f"🚨 <b>Member report</b>\n"
+                   f"Reported: {user_tag(target)} (<code>{target.id}</code>)\n"
+                   f"Reported by: {user_tag(update.effective_user)}\n"
+                   f"Chat: {html.escape(update.effective_chat.title or str(update.effective_chat.id))}\n"
+                   f"Reason: {html.escape(reason)}")
+    admins = await context.bot.get_chat_administrators(update.effective_chat.id)
+    sent = 0
+    for admin in admins:
+        if admin.user.is_bot:
+            continue
+        try:
+            await context.bot.send_message(admin.user.id, report_text, parse_mode="HTML")
+            sent += 1
+        except TelegramError:
+            pass
+    await msg.reply_text("✅ Report sent to admins." if sent else "Report noted, but admins must start the bot in private to receive DMs.")
+
+async def owner_command(update, context):
+    try:
+        chat = await context.bot.get_chat(update.effective_chat.id)
+        owner = chat.get_member if False else None
+        admins = await context.bot.get_chat_administrators(update.effective_chat.id)
+        creator = next((a.user for a in admins if a.status == "creator"), None)
+        if creator:
+            await update.effective_message.reply_text(f"👑 Group owner: {user_tag(creator)}", parse_mode="HTML")
+        else:
+            await update.effective_message.reply_text("Could not identify the group owner.")
+    except TelegramError as exc:
+        await update.effective_message.reply_text(f"Could not find group owner: {exc}")
+
+async def id_command(update, context):
+    msg = update.effective_message
+    target = await get_target_user(update, context) if (msg.reply_to_message or context.args) else update.effective_user
+    if not target:
+        await msg.reply_text("User not found. Reply to them or use a known @username/user ID.")
+        return
+    await msg.reply_text(f"User ID: {target.id}\\nChat ID: {update.effective_chat.id}")
+
+
+async def intro_command(update, context):
+    msg = update.effective_message
+    if not msg.reply_to_message or not msg.reply_to_message.from_user:
+        await msg.reply_text("Reply to a member's message with /intro. The bot can only show an intro if one has been saved.")
+        return
+    uid = msg.reply_to_message.from_user.id
+    intro = get_setting(update.effective_chat.id, f"intro:{uid}", "")
+    await msg.reply_text(intro or "No intro saved for this member.")
+
+async def isdeleted_command(update, context):
+    if not context.args or not context.args[0].isdigit():
+        await update.effective_message.reply_text("Usage: /isdeleted USER_ID")
+        return
+    uid = int(context.args[0])
+    try:
+        user = await context.bot.get_chat(uid)
+        await update.effective_message.reply_text(f"Telegram returned an account for ID {uid}: {user.first_name or 'User'}.")
+    except TelegramError:
+        await update.effective_message.reply_text("Telegram could not resolve this ID. This does not prove the account is deleted; privacy or API limits can cause this too.")
+
+TRUTHS = ["What is one goal you have not told anyone?", "What is a harmless secret talent you have?", "What is the funniest misunderstanding you've had?", "Which song do you secretly enjoy?"]
+DARES = ["Send a kind compliment to someone in the group.", "Write a sentence without using the letter 'e'.", "Share a funny (non-personal) emoji story.", "Describe your day using only three emojis."]
+PUZZLES = [("What has keys but can't open locks?", "A piano."), ("What gets wetter as it dries?", "A towel."), ("What has a face and two hands but no arms or legs?", "A clock.")]
+async def truth_command(update, context): await update.effective_message.reply_text("💬 TRUTH: " + random.choice(TRUTHS))
+async def dare_command(update, context): await update.effective_message.reply_text("🎯 DARE: " + random.choice(DARES))
+async def puzzle_command(update, context):
+    q, a = random.choice(PUZZLES)
+    await update.effective_message.reply_text(f"🧩 {q}\n\nAnswer: ||{a}||", parse_mode="MarkdownV2")
+
+async def whisper_message(update, context):
+    """Create a one-time, recipient-only whisper button in a group."""
+    msg = update.effective_message
+    text_value = (msg.text or "").strip()
+    bot_user = await context.bot.get_me()
+    prefix = "@" + (bot_user.username or "")
+    if not bot_user.username or not text_value.lower().startswith(prefix.lower()):
+        return
+
+    rest = text_value[len(prefix):].strip()
+    if not rest:
+        return
+
+    parts = rest.split(maxsplit=1)
+    # Targeted whisper: @BotUsername @member message OR @BotUsername user_id message
+    if len(parts) == 2 and (parts[0].isdigit() or parts[0].startswith("@")):
+        target_arg, body = parts[0], parts[1].strip()
+        if not body:
+            await msg.reply_text("Add a message after the recipient.")
+            return
+
+        if target_arg.isdigit():
+            target_id = int(target_arg)
+        else:
+            with connect() as con:
+                row = con.execute(
+                    "SELECT user_id FROM members WHERE chat_id=? AND LOWER(username)=?",
+                    (update.effective_chat.id, target_arg[1:].lower())
+                ).fetchone()
+            if not row:
+                await msg.reply_text(
+                    "I can't find that username in this group yet. "
+                    "The person needs to send a message in the group first."
+                )
+                return
+            target_id = int(row["user_id"])
+
+        if target_id == update.effective_user.id:
+            await msg.reply_text("You cannot whisper to yourself.")
+            return
+
+        # Make sure target is a member of this group.
+        try:
+            member = await context.bot.get_chat_member(update.effective_chat.id, target_id)
+            if member.status in ("left", "kicked"):
+                await msg.reply_text("That user is not currently a member of this group.")
+                return
+        except TelegramError:
+            await msg.reply_text("I couldn't verify that user in this group.")
+            return
+
+        try:
+            await msg.delete()
+        except TelegramError:
+            await msg.reply_text(
+                "I need Delete Messages permission to hide the original whisper command."
+            )
+            return
+
+        import secrets
+        token = secrets.token_urlsafe(8)
+        with connect() as con:
+            con.execute(
+                "INSERT INTO whispers(token,chat_id,sender_id,target_id,body,created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (token, update.effective_chat.id, update.effective_user.id,
+                 target_id, body, datetime.now(timezone.utc).isoformat())
+            )
+
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("👀 Read whisper", callback_data=f"whisper:{token}")
+        ]])
+        await context.bot.send_message(
+            update.effective_chat.id,
+            "🤫 A secret whisper is waiting for its recipient.",
+            reply_markup=keyboard
+        )
+        return
+
+    # Self-whisper: @BotUsername your text -> send only to the sender in private.
+    try:
+        await context.bot.send_message(
+            chat_id=update.effective_user.id,
+            text="🤫 Your whisper:\n" + rest
+        )
+        await msg.delete()
+    except TelegramError:
+        try:
+            await msg.reply_text("Start me in private first, then send your whisper again.")
+        except TelegramError:
+            pass
+
+
+async def read_whisper(update, context):
+    """Only the intended recipient receives the whisper, privately."""
+    query = update.callback_query
+    token = query.data.split(":", 1)[1]
+
+    with connect() as con:
+        row = con.execute(
+            "SELECT sender_id,target_id,body FROM whispers WHERE token=?",
+            (token,)
+        ).fetchone()
+
+    if not row:
+        await query.answer("This whisper is no longer available.", show_alert=True)
+        return
+
+    if query.from_user.id != row["target_id"]:
+        await query.answer("This whisper is not for you 🤫", show_alert=True)
+        return
+
+    try:
+        await context.bot.send_message(
+            chat_id=row["target_id"],
+            text="🤫 Secret whisper:\n" + row["body"]
+        )
+    except TelegramError:
+        await query.answer(
+            "Start the bot in private first, then tap Read whisper again.",
+            show_alert=True
+        )
+        return
+
+    with connect() as con:
+        con.execute("DELETE FROM whispers WHERE token=?", (token,))
+
+    await query.answer("Whisper sent to your private chat 🤫", show_alert=True)
+
+
+SOCIAL_MEDIA_KEYS = {"kiss":"kissmedia", "hug":"hugmedia", "slap":"slapmedia",
+                     "punch":"punchmedia", "bite":"bitemedia", "murder":"murdermedia"}
+SOCIAL_LINES = {
+    "kiss":"💋 {a} sends a friendly kiss to {b}.", "hug":"🫂 {a} gives {b} a hug.",
+    "slap":"🖐️ {a} playfully slaps {b}.", "punch":"🥊 {a} playfully punches {b}.",
+    "bite":"🦷 {a} gives {b} a playful nibble.", "murder":"🎭 {a} defeats {b} in a fictional game scene.",
+    "love":"❤️ {a} sends love to {b}.", "crush":"💘 {a}, your fictional crush check is {n}%!",
+    "look":"✨ {b}'s style rating: {n}/100 (just for fun).", "brain":"🧠 {b}'s brain-power score: {n}/100 (just for fun).",
+    "stupid_meter":"🤪 {b}'s silly-meter: {n}/100 (just for fun)."
+}
+async def social_action(update, context, action):
+    msg = update.effective_message
+    target = msg.reply_to_message.from_user if msg.reply_to_message else None
+    if not target:
+        await msg.reply_text(f"Reply to a member with /{action}.")
+        return
+    actor = update.effective_user
+    line = SOCIAL_LINES[action].format(a=user_tag(actor), b=user_tag(target), n=random.randint(1,100))
+    key = SOCIAL_MEDIA_KEYS.get(action)
+    media = get_setting(update.effective_chat.id, key, "") if key else ""
+    try:
+        if media:
+            if media.startswith("photo:"): await msg.reply_photo(media[6:], caption=line, parse_mode="HTML")
+            elif media.startswith("video:"): await msg.reply_video(media[6:], caption=line, parse_mode="HTML")
+            elif media.startswith("animation:"): await msg.reply_animation(media[10:], caption=line, parse_mode="HTML")
+            else: await msg.reply_text(line, parse_mode="HTML")
+        else:
+            await msg.reply_text(line, parse_mode="HTML")
+    except TelegramError:
+        await msg.reply_text(line, parse_mode="HTML")
+
+async def set_social_media(update, context, action):
+    if not await require_admin(update, context): return
+    msg = update.effective_message
+    source = msg.reply_to_message
+    if not source:
+        await msg.reply_text(f"Reply to a photo, video, or GIF with /set{action}media.")
+        return
+    if source.photo: value = "photo:" + source.photo[-1].file_id
+    elif source.video: value = "video:" + source.video.file_id
+    elif source.animation: value = "animation:" + source.animation.file_id
+    else:
+        await msg.reply_text("Supported media: photo, video, or GIF.")
+        return
+    set_setting(update.effective_chat.id, SOCIAL_MEDIA_KEYS[action], value)
+    await msg.reply_text(f"✅ {action.title()} media saved for this group.")
+
+async def own_command(update, context):
+    msg = update.effective_message
+    if not msg.reply_to_message or not (msg.reply_to_message.sticker or msg.reply_to_message.photo):
+        await msg.reply_text("Reply to a sticker or photo with /own. This starter version sends the pack-creation link workflow; full pack creation needs a supported sticker file.")
+        return
+    await msg.reply_text("To create a personal pack, open @Stickers and choose /newpack. The bot cannot create a pack from a Telegram photo without converting and uploading a sticker file.")
+
+
+# ------------------------------- MESSAGE HANDLER -------------------------------
+
+async def process_message(update, context):
+    msg, user, chat = update.effective_message, update.effective_user, update.effective_chat
+    if not msg or not user or not chat or user.is_bot: return
+    await track_user(update, context)
+    text = msg.text or msg.caption or ""
+    if not text: return
+    if text.startswith((".", "!")):
+        return
+    if text.startswith("@"):
+        await whisper_message(update, context)
+        return
+
+    # Do not apply text filters to commands.
+    if text.startswith("/"): return
+
+    # AI responds only to explicit bot mentions or replies to the bot.
+    if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+        try:
+            bot_user = await context.bot.get_me()
+            if message_mentions_bot(msg, bot_user.id, bot_user.username or ""):
+                await ai_reply(update, context, text)
+                return
+        except TelegramError as exc:
+            LOG.warning("Could not check bot mention: %s", exc)
+
+    # Per-user rolling flood window (10 seconds).
+    now = time.monotonic()
+    key = (chat.id, user.id)
+    buckets = context.application.bot_data.setdefault("flood_buckets", {})
+    times = [t for t in buckets.get(key, []) if now - t <= 10]
+    times.append(now)
+    buckets[key] = times
+
+    triggered = False
+    try:
+        limit = int(get_setting(chat.id, "flood", "off"))
+        if limit >= 2 and len(times) >= limit: triggered = True
+    except ValueError:
+        pass
+    timer = get_setting(chat.id, "floodtimer", "off")
+    if timer != "off":
+        parts = timer.split()
+        if len(parts) == 2:
+            try:
+                if len(times) >= int(parts[0]) and int(parts[1]) <= 10: triggered = True
+            except ValueError: pass
+
+    if triggered:
+        buckets[key] = []
+        if get_setting(chat.id, "clearflood", "off") == "on":
+            try: await msg.delete()
+            except TelegramError: pass
+        # Auto-punishments are deliberately disabled: only the bot owner may
+        # perform moderation, and a normal member message cannot authorize it.
+        if is_owner(user.id):
+            mode = get_setting(chat.id, "floodmode", "mute 1h")
+            await send_moderation_action(context, chat.id, user.id, mode, "Antiflood")
+        else:
+            await msg.reply_text("🌊 Flood detected. Messages were counted; owner-only moderation is not enabled automatically.")
+        return
+
+    with connect() as con:
+        filter_rows = con.execute("SELECT trigger,reply FROM filters_data WHERE chat_id=?", (chat.id,)).fetchall()
+    lower = text.casefold()
+    for row in filter_rows:
+        if row["trigger"].casefold() in lower:
+            await msg.reply_text(row["reply"])
+            break
+
+    with connect() as con:
+        block_rows = con.execute("SELECT trigger,reason FROM blocklists WHERE chat_id=?", (chat.id,)).fetchall()
+    for row in block_rows:
+        if wildcard_regex(row["trigger"]).search(lower):
+            if get_setting(chat.id, "blocklistdelete", "on") == "on":
+                try: await msg.delete()
+                except TelegramError: pass
+            # No automated ban/mute/kick: moderation remains owner-only.
+            if get_setting(chat.id, "blocklistmode", "nothing").split()[0] == "warn":
+                await context.bot.send_message(chat.id, f"⚠️ Blocklist match: {row['reason'] or get_setting(chat.id, 'blockreason', 'Blocklist violation')}")
+            break
+
+
+# ------------------------------- ERROR HANDLER -------------------------------
+
+async def error_handler(update, context):
+    LOG.exception("Unhandled bot error", exc_info=context.error)
+
+
+async def prefix_command_handler(update, context):
+    msg = update.effective_message
+    raw = (msg.text or "").strip()
+    match = re.match(r"^[.!]([A-Za-z_]+)(?:\s+(.*))?$", raw, re.S)
+    if not match:
+        return
+    name = match.group(1).lower()
+    arg_text = (match.group(2) or "").strip()
+    aliases = {
+        "promote": promote, "demote": demote, "demote_all": demote_all,
+        "title": set_title, "warn": warn, "warns": warnings, "warnings": warnings,
+        "unwarn": unwarn, "mute": mute, "dmute": dmute, "smute": smute,
+        "unmute": unmute, "tmute": tmute, "ban": ban, "dban": dban, "sban": sban,
+        "unban": unban, "kick": kick, "skick": skick, "pin": pin,
+        "unpin": unpin, "d": delete_message_command,
+        "fullpowerpromote": fullpowerpromote,
+        "withoutrightspromote": without_rights_promote,
+        "id": id_command,
+    }
+    callback = aliases.get(name)
+    if not callback:
+        return
+    context.args = arg_text.split() if arg_text else []
+    await callback(update, context)
+
+
+# ------------------------------- REGISTRATION -------------------------------
+
+COMMANDS = {
+    "start": start, "help": help_command, "id": id_command,
+    "pinned": pinned, "pin": pin, "permapin": permapin,
+    "unpin": unpin, "unpinall": unpinall,
+    "antichannelpin": antichannelpin, "cleanlinked": cleanlinked,
+    "purge": purge, "spurge": spurge, "del": del_command,
+    "purgefrom": purgefrom, "purgeto": purgeto,
+    "filter": filter_add, "filters": filters_list,
+    "stop": filter_stop, "stopall": filter_stopall,
+    "addblocklist": addblocklist, "rmblocklist": rmblocklist,
+    "unblocklistall": unblocklistall, "blocklist": blocklist,
+    "blocklistmode": blocklistmode, "blocklistdelete": blocklistdelete,
+    "setblocklistreason": setblocklistreason,
+    "resetblocklistreason": resetblocklistreason,
+    "flood": flood, "setflood": setflood,
+    "setfloodtimer": setfloodtimer, "floodmode": floodmode,
+    "clearflood": clearflood,
+    "promote": promote, "demote": demote, "demote_all": demote_all,
+    "title": set_title, "fullpowerpromote": fullpowerpromote,
+    "withoutrightspromote": without_rights_promote,
+    "adminlist": adminlist, "admincache": admincache,
+    "anonadmin": anonadmin, "adminerror": adminerror,
+    "dice": dice, "kill": kill, "revive": revive, "rob": rob, "tax": tax,
+    "bal": bal, "protect": protect, "protection": protection,
+    "killtop": killtop, "allhistory": allhistory,
+    "ban": ban, "kick": kick, "mute": mute, "tmute": tmute, "unmute": unmute,
+    "unban": unban, "warn": warn, "warns": warnings,
+    "warnings": warnings, "unwarn": unwarn, "dmute": dmute,
+    "smute": smute, "dban": dban, "sban": sban, "skick": skick,
+    "d": delete_message_command,
+    "waifu": waifu, "setwaifuimage": setwaifuimage,
+    "marry": marry, "divorce": divorce, "marriages": marriages,
+    "addcoins": addcoins,
+    "font": font_command, "voice": voice_command,
+    "admins": admins_command, "report": report_command,
+    "owner": owner_command,
+    "kiss": lambda u, c: social_action(u, c, "kiss"),
+    "hug": lambda u, c: social_action(u, c, "hug"),
+    "slap": lambda u, c: social_action(u, c, "slap"),
+    "punch": lambda u, c: social_action(u, c, "punch"),
+    "bite": lambda u, c: social_action(u, c, "bite"),
+    "murder": lambda u, c: social_action(u, c, "murder"),
+    "love": lambda u, c: social_action(u, c, "love"),
+    "crush": lambda u, c: social_action(u, c, "crush"),
+    "look": lambda u, c: social_action(u, c, "look"),
+    "brain": lambda u, c: social_action(u, c, "brain"),
+    "stupid_meter": lambda u, c: social_action(u, c, "stupid_meter"),
+    "setkissmedia": lambda u, c: set_social_media(u, c, "kiss"),
+    "sethugmedia": lambda u, c: set_social_media(u, c, "hug"),
+    "setslapmedia": lambda u, c: set_social_media(u, c, "slap"),
+    "setpunchmedia": lambda u, c: set_social_media(u, c, "punch"),
+    "setbitemedia": lambda u, c: set_social_media(u, c, "bite"),
+    "setmurdermedia": lambda u, c: set_social_media(u, c, "murder"),
+}
+
+
+def main():
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
+
+    setup_db()
+
+    app = Application.builder().token(TOKEN).build()
+
+    for name, callback in COMMANDS.items():
+        app.add_handler(CommandHandler(name, callback))
+
+    app.add_handler(CallbackQueryHandler(read_whisper, pattern=r"^whisper:"), group=0)
+    app.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, prefix_command_handler),
+        group=0
+    )
+    app.add_handler(
+        MessageHandler(filters.ALL & ~filters.COMMAND, process_message),
+        group=1
+    )
+
+    app.add_error_handler(error_handler)
+
+    LOG.info("Bot polling started")
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()
