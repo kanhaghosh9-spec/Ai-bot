@@ -1,5 +1,4 @@
-python-telegram-bot==21.10
+python-telegram-bot>=22.5,<23
 httpx>=0.27,<1
-Pillow>=10.0,<12
 gTTS>=2.5,<3
-deep-translator>=1.11,<2
+Pillow>=10.0,<12
