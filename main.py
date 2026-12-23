@@ -296,8 +296,8 @@ async def help_command(update, context):
         "🚫 BLOCKLIST: /addblocklist /rmblocklist /unblocklistall /blocklist /blocklistmode /blocklistdelete /setblocklistreason /resetblocklistreason\n"
         "🌊 FLOOD: /flood /setflood /setfloodtimer /floodmode /clearflood\n"
         "👮 ADMIN: /promote /demote /adminlist /admincache /anonadmin /adminerror\n"
-        "🎮 ECONOMY: /dice /kill /bal /protect /killtop /addcoins (owner only)\n"
-        "🌸 SOCIAL: /waifu /marry /marriages\n"
+        "🎮 ECONOMY: /dice /kill /revive /rob /bal /protect /killtop /addcoins (owner only)\n"
+        "🌸 SOCIAL: /waifu /marry /divorce /marriages\n"
         "👤 HISTORY: /allhistory\n"
         "🛡️ MODERATION: /ban /kick /mute /unmute /unban /warn /warnings (admins + owner)"
     )
@@ -765,6 +765,11 @@ async def is_protected(chat_id, user_id):
         return False
 
 
+def user_tag(user):
+    """Safe Telegram HTML mention for a user."""
+    return f'<a href="tg://user?id={user.id}">{html.escape(user.full_name)}</a>'
+
+
 async def kill(update, context):
     # In-chat game action: target must be the replied-to group member.
     chat_id, killer = update.effective_chat.id, update.effective_user
@@ -799,7 +804,7 @@ async def kill(update, context):
             await msg.reply_text("🛡️ Bot owner protection is ON.")
             return
     elif await is_protected(chat_id, target.id):
-        await msg.reply_text(f"🛡️ {html.escape(target.full_name)} is protected for now!", parse_mode="HTML")
+        await msg.reply_text(f"🛡️ {user_tag(target)} is protected for now!", parse_mode="HTML")
         return
 
     # Calendar-day cooldown uses India Standard Time; resets at 12:00 AM IST.
@@ -811,7 +816,10 @@ async def kill(update, context):
             (chat_id, target.id, today)
         ).fetchone()
         if already:
-            await msg.reply_text("Victim Already Dead 🥀😍")
+            await msg.reply_text(
+                f"🥀 {user_tag(target)} is already out for today. Use /revive by replying to their message (555 coins).",
+                parse_mode="HTML"
+            )
             return
         con.execute(
             "INSERT INTO daily_kill_victims(chat_id,victim_id,killed_on) VALUES(?,?,?)",
@@ -825,8 +833,100 @@ async def kill(update, context):
         )
 
     await msg.reply_text(
-        f"💀 {html.escape(killer.first_name)} knocked out {html.escape(target.first_name)}!\n"
+        f"💀 {user_tag(killer)} knocked out {user_tag(target)}!\n"
         f"🏆 Reward: +{reward} coins\n💰 Balance: {balance_of(chat_id, killer.id)} coins",
+        parse_mode="HTML"
+    )
+
+
+async def revive(update, context):
+    """Revive today's knocked-out target for 555 coins; must reply to them."""
+    msg = update.effective_message
+    chat_id = update.effective_chat.id
+    reviver = update.effective_user
+    if not msg.reply_to_message or not msg.reply_to_message.from_user:
+        await msg.reply_text("Reply to the knocked-out member's message with /revive.")
+        return
+
+    target = msg.reply_to_message.from_user
+    if target.is_bot or target.id == reviver.id:
+        await msg.reply_text("You must reply to another group member, not yourself or a bot.")
+        return
+
+    today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
+    ensure_economy(chat_id, reviver.id)
+    with connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        dead = con.execute(
+            "SELECT 1 FROM daily_kill_victims WHERE chat_id=? AND victim_id=? AND killed_on=?",
+            (chat_id, target.id, today)
+        ).fetchone()
+        if not dead:
+            con.rollback()
+            await msg.reply_text(f"💚 {user_tag(target)} is not currently knocked out today.", parse_mode="HTML")
+            return
+        row = con.execute(
+            "SELECT coins FROM economy WHERE chat_id=? AND user_id=?",
+            (chat_id, reviver.id)
+        ).fetchone()
+        coins = row["coins"] if row else 0
+        if coins < 555:
+            con.rollback()
+            await msg.reply_text(f"❌ You need 555 coins to revive {user_tag(target)}. Balance: {coins}.", parse_mode="HTML")
+            return
+        con.execute("UPDATE economy SET coins=coins-555 WHERE chat_id=? AND user_id=?", (chat_id, reviver.id))
+        con.execute(
+            "DELETE FROM daily_kill_victims WHERE chat_id=? AND victim_id=? AND killed_on=?",
+            (chat_id, target.id, today)
+        )
+        con.commit()
+
+    await msg.reply_text(
+        f"💚 {user_tag(reviver)} revived {user_tag(target)}!\n"
+        f"🪙 Cost: 555 coins\n💰 Your balance: {balance_of(chat_id, reviver.id)} coins",
+        parse_mode="HTML"
+    )
+
+
+async def rob(update, context):
+    """Steal a random amount from an unprotected replied-to member."""
+    msg = update.effective_message
+    chat_id = update.effective_chat.id
+    robber = update.effective_user
+    if not msg.reply_to_message or not msg.reply_to_message.from_user:
+        await msg.reply_text("Reply to a member's message with /rob.")
+        return
+
+    target = msg.reply_to_message.from_user
+    if target.id == robber.id:
+        await msg.reply_text("You cannot rob yourself.")
+        return
+    if target.is_bot:
+        await msg.reply_text("🤖 Bots cannot be robbed.")
+        return
+    if await is_protected(chat_id, target.id):
+        await msg.reply_text(f"🛡️ {user_tag(target)} is protected and cannot be robbed.", parse_mode="HTML")
+        return
+
+    ensure_economy(chat_id, robber.id)
+    ensure_economy(chat_id, target.id)
+    with connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT coins FROM economy WHERE chat_id=? AND user_id=?", (chat_id, target.id)).fetchone()
+        target_coins = row["coins"] if row else 0
+        if target_coins <= 0:
+            con.rollback()
+            await msg.reply_text(f"💸 {user_tag(target)} has no coins to steal.", parse_mode="HTML")
+            return
+        amount = min(target_coins, random.randint(50, 200))
+        con.execute("UPDATE economy SET coins=coins-? WHERE chat_id=? AND user_id=?", (amount, chat_id, target.id))
+        con.execute("UPDATE economy SET coins=coins+? WHERE chat_id=? AND user_id=?", (amount, chat_id, robber.id))
+        con.commit()
+
+    await msg.reply_text(
+        f"🦹 {user_tag(robber)} robbed {user_tag(target)}!\n"
+        f"💰 Stolen: {amount} coins\n"
+        f"💳 {user_tag(target)}'s remaining balance: {balance_of(chat_id, target.id)} coins",
         parse_mode="HTML"
     )
 
@@ -860,7 +960,7 @@ async def tax(update, context):
         con.execute("UPDATE economy SET coins=coins-? WHERE chat_id=? AND user_id=?", (amount, chat_id, target.id))
         con.commit()
     await msg.reply_text(
-        f"🧾 Tax collected from {html.escape(target.full_name)}: {amount} coins\n"
+        f"🧾 Tax collected from {user_tag(target)}: {amount} coins\n"
         f"💰 Remaining balance: {current - amount} coins",
         parse_mode="HTML"
     )
@@ -903,14 +1003,17 @@ async def protect(update, context):
         con.execute("BEGIN IMMEDIATE")
         row = con.execute("SELECT coins FROM economy WHERE chat_id=? AND user_id=?",
                           (chat_id, user_id)).fetchone()
-        if row["coins"] < 500:
+        if row["coins"] < 555:
             con.rollback()
-            await update.effective_message.reply_text(f"You need 500 coins. Your balance: {row['coins']}."); return
+            await update.effective_message.reply_text(f"You need 555 coins. Your balance: {row['coins']}."); return
         expires = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
-        con.execute("UPDATE economy SET coins=coins-500, protection_until=? WHERE chat_id=? AND user_id=?",
+        con.execute("UPDATE economy SET coins=coins-555, protection_until=? WHERE chat_id=? AND user_id=?",
                     (expires, chat_id, user_id))
         con.commit()
-    await update.effective_message.reply_text("🛡️ Protection activated for 24 hours. 500 coins deducted.")
+    await update.effective_message.reply_text(
+        f"🛡️ {user_tag(update.effective_user)} activated protection for 24 hours. 555 coins deducted.",
+        parse_mode="HTML"
+    )
 
 
 async def bal(update, context):
@@ -1223,7 +1326,49 @@ async def marry(update, context):
             (chat_id, a, b, datetime.now(timezone.utc).isoformat())
         )
     await update.effective_message.reply_text(
-        f"💍 {user1.full_name} and {target.full_name} are now married in this group's fun marriage list!"
+        f"💍 {user_tag(user1)} and {user_tag(target)} are now married in this group's fun marriage list!",
+        parse_mode="HTML"
+    )
+
+
+async def divorce(update, context):
+    """End the caller's marriage; optionally reply to their spouse's message."""
+    msg = update.effective_message
+    chat_id = update.effective_chat.id
+    caller = update.effective_user
+    spouse = msg.reply_to_message.from_user if msg.reply_to_message else None
+
+    with connect() as con:
+        if spouse:
+            if spouse.id == caller.id or spouse.is_bot:
+                await msg.reply_text("Reply to your spouse's message to divorce.")
+                return
+            a, b = sorted((caller.id, spouse.id))
+            row = con.execute(
+                "SELECT user1,user2 FROM marriages WHERE chat_id=? AND user1=? AND user2=?",
+                (chat_id, a, b)
+            ).fetchone()
+        else:
+            row = con.execute(
+                "SELECT user1,user2 FROM marriages WHERE chat_id=? AND (user1=? OR user2=?)",
+                (chat_id, caller.id, caller.id)
+            ).fetchone()
+
+        if not row:
+            await msg.reply_text("💔 No matching marriage found. Reply to your spouse with /divorce, or use /divorce to end your own marriage.")
+            return
+        a, b = row["user1"], row["user2"]
+        con.execute("DELETE FROM marriages WHERE chat_id=? AND user1=? AND user2=?", (chat_id, a, b))
+
+    spouse_id = b if a == caller.id else a
+    try:
+        spouse_user = await context.bot.get_chat(spouse_id)
+        spouse_tag = user_tag(spouse_user)
+    except TelegramError:
+        spouse_tag = f'<a href="tg://user?id={spouse_id}">your spouse</a>'
+    await msg.reply_text(
+        f"💔 {user_tag(caller)} and {spouse_tag} are no longer married in this group's list.",
+        parse_mode="HTML"
     )
 
 
@@ -1349,7 +1494,14 @@ async def ai_reply(update, context, user_text):
                 headers={"Authorization": f"Bearer {AI_API_KEY}", "Content-Type": "application/json"},
                 json={"model": AI_MODEL, "messages": messages, "temperature": 0.85, "max_tokens": 220},
             )
-            response.raise_for_status()
+            if response.is_error:
+                # Log Groq's response body (without request headers/API key) so
+                # hosting-side 404/401/400 errors can be diagnosed accurately.
+                LOG.warning(
+                    "Groq API returned HTTP %s. Response body: %s",
+                    response.status_code, response.text[:1200]
+                )
+                response.raise_for_status()
             answer = response.json()["choices"][0]["message"]["content"].strip()
         if not answer:
             raise ValueError("AI returned an empty response")
@@ -1467,12 +1619,12 @@ COMMANDS = {
     "clearflood": clearflood,
     "promote": promote, "demote": demote, "adminlist": adminlist,
     "admincache": admincache, "anonadmin": anonadmin, "adminerror": adminerror,
-    "dice": dice, "kill": kill, "tax": tax, "bal": bal, "protect": protect, "protection": protection,
+    "dice": dice, "kill": kill, "revive": revive, "rob": rob, "tax": tax, "bal": bal, "protect": protect, "protection": protection,
     "killtop": killtop, "allhistory": allhistory,
     "ban": ban, "kick": kick, "mute": mute, "unmute": unmute,
     "unban": unban, "warn": warn, "warnings": warnings,
     "waifu": waifu, "setwaifuimage": setwaifuimage,
-    "marry": marry, "marriages": marriages,
+    "marry": marry, "divorce": divorce, "marriages": marriages,
     "addcoins": addcoins,
 }
 
