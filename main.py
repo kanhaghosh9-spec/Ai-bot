@@ -84,6 +84,14 @@ def setup_db():
             photo_url TEXT NOT NULL,
             bond INTEGER NOT NULL,
             assigned_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS group_waifu_assignments(
+            chat_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            waifu_user_id INTEGER NOT NULL,
+            waifu_user_name TEXT NOT NULL,
+            bond INTEGER NOT NULL,
+            assigned_at TEXT NOT NULL,
+            PRIMARY KEY(chat_id, user_id));
         """)
 
 
@@ -1033,56 +1041,80 @@ async def setwaifuimage(update, context):
 
 
 async def waifu(update, context):
+    """Assign a random tracked group member as the caller's waifu for 12 hours."""
     user = update.effective_user
-    now = datetime.now(timezone.utc)
-    photo_file_id = get_setting(0, "waifu_image", "")
-    waifu_name = get_setting(0, "waifu_name", "Custom Waifu")
+    chat = update.effective_chat
+    message = update.effective_message
 
+    if not chat or chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        await message.reply_text("🌸 /waifu command group chat mein use karo.")
+        return
+
+    photo_file_id = get_setting(0, "waifu_image", "")
     if not photo_file_id:
-        await update.effective_message.reply_text(
-            "🌸 Waifu image is not configured yet. Bot owner: reply to a photo with /setwaifuimage [name]."
+        await message.reply_text(
+            "🌸 Waifu image set nahi hai. Owner kisi photo par reply karke /setwaifuimage [name] use kare."
         )
         return
 
+    now = datetime.now(timezone.utc)
     assignment = None
     with connect() as con:
         assignment = con.execute(
-            "SELECT waifu_name,photo_url,bond,assigned_at FROM waifu_assignments WHERE user_id=?",
-            (user.id,),
+            "SELECT waifu_user_id, waifu_user_name, bond, assigned_at "
+            "FROM group_waifu_assignments WHERE chat_id=? AND user_id=?",
+            (chat.id, user.id),
         ).fetchone()
 
-    if assignment:
-        try:
-            assigned_at = datetime.fromisoformat(assignment["assigned_at"])
-            if assigned_at.tzinfo is None:
-                assigned_at = assigned_at.replace(tzinfo=timezone.utc)
-            if now - assigned_at < timedelta(hours=12):
-                bond = assignment["bond"]
-            else:
+        if assignment:
+            try:
+                assigned_at = datetime.fromisoformat(assignment["assigned_at"])
+                if assigned_at.tzinfo is None:
+                    assigned_at = assigned_at.replace(tzinfo=timezone.utc)
+                if now - assigned_at >= timedelta(hours=12):
+                    assignment = None
+            except (TypeError, ValueError):
                 assignment = None
-        except (TypeError, ValueError):
-            assignment = None
 
-    if not assignment:
-        bond = random.randint(1, 100)
-        with connect() as con:
+        if not assignment:
+            candidates = con.execute(
+                "SELECT user_id, first_name, username FROM members "
+                "WHERE chat_id=? AND user_id<>?",
+                (chat.id, user.id),
+            ).fetchall()
+            if not candidates:
+                await message.reply_text(
+                    "🌸 Abhi group ke aur members ka record nahi mila. Pehle kuch members group mein message bhejein, phir /waifu try karo."
+                )
+                return
+
+            chosen = random.choice(candidates)
+            waifu_user_id = chosen["user_id"]
+            waifu_user_name = chosen["first_name"] or chosen["username"] or "Group Member"
+            bond = random.randint(1, 100)
             con.execute(
-                """INSERT INTO waifu_assignments(user_id,waifu_name,photo_url,bond,assigned_at)
-                   VALUES(?,?,?,?,?)
-                   ON CONFLICT(user_id) DO UPDATE SET
-                   waifu_name=excluded.waifu_name, photo_url=excluded.photo_url,
+                """INSERT INTO group_waifu_assignments
+                   (chat_id, user_id, waifu_user_id, waifu_user_name, bond, assigned_at)
+                   VALUES(?,?,?,?,?,?)
+                   ON CONFLICT(chat_id,user_id) DO UPDATE SET
+                   waifu_user_id=excluded.waifu_user_id,
+                   waifu_user_name=excluded.waifu_user_name,
                    bond=excluded.bond, assigned_at=excluded.assigned_at""",
-                (user.id, waifu_name, photo_file_id, bond, now.isoformat()),
+                (chat.id, user.id, waifu_user_id, waifu_user_name, bond, now.isoformat()),
             )
+        else:
+            waifu_user_id = assignment["waifu_user_id"]
+            waifu_user_name = assignment["waifu_user_name"]
+            bond = assignment["bond"]
 
-    user_tag = f'<a href="tg://user?id={user.id}">{html.escape(user.full_name)}</a>'
+    caller_tag = f'<a href="tg://user?id={user.id}">{html.escape(user.full_name)}</a>'
+    waifu_tag = f'<a href="tg://user?id={waifu_user_id}">{html.escape(waifu_user_name)}</a>'
     caption = (
-        f"🌸 Today your waifu: <b>{html.escape(waifu_name)}</b>\n"
-        f"👤 User: {user_tag}\n"
+        f"🌸 {caller_tag}'s waifu today is {waifu_tag}!\n"
         f"💗 Bond: <b>{bond}/100</b>\n"
-        "⏳ Your waifu refreshes in 12 hours."
+        "⏳ New waifu after 12 hours."
     )
-    await update.effective_message.reply_photo(
+    await message.reply_photo(
         photo=photo_file_id, caption=caption, parse_mode="HTML"
     )
 
