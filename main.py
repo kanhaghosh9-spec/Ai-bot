@@ -1,4 +1,3 @@
-
 """Telegram group bot - consolidated main.py
 Requires: python-telegram-bot==21.10
 Environment: BOT_TOKEN (required), OWNER_ID (default 7782541493)
@@ -17,6 +16,8 @@ import random
 import re
 import sqlite3
 import time
+
+import httpx
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1289,6 +1290,77 @@ async def addcoins(update, context):
     )
 
 
+# ------------------------------- AI MENTION REPLIES -------------------------------
+
+AI_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+AI_MODEL = os.getenv("AI_MODEL", "llama-3.3-70b-versatile").strip()
+AI_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
+
+AI_SYSTEM_PROMPT = (
+    "You are a witty, context-aware Telegram group member. Reply naturally to the "
+    "user's exact message and recent conversation. Understand Hindi, Hinglish, and "
+    "English. You may use playful humour, clever roasting, light teasing, and mild "
+    "cheeky humour, but never explicit sexual content, threats, hateful abuse, or "
+    "targeted harassment. If the user is serious, upset, asking a real question, "
+    "or discussing something sensitive, respond helpfully and respectfully instead "
+    "of roasting. Do not claim to be human. Keep replies concise, specific, and "
+    "non-repetitive. Do not invent facts. Reply in the language the user used."
+)
+
+def message_mentions_bot(msg, bot_id, bot_username):
+    """Only trigger on an explicit bot mention or a reply to the bot."""
+    if msg.reply_to_message and msg.reply_to_message.from_user:
+        if msg.reply_to_message.from_user.id == bot_id:
+            return True
+    entities = list(msg.entities or []) + list(msg.caption_entities or [])
+    for entity in entities:
+        if entity.type == "mention" and bot_username:
+            raw = (msg.text or msg.caption or "")[entity.offset:entity.offset + entity.length]
+            if raw.lstrip("@").casefold() == bot_username.casefold():
+                return True
+        if entity.type == "text_mention" and entity.user and entity.user.id == bot_id:
+            return True
+    return False
+
+async def ai_reply(update, context, user_text):
+    if not AI_API_KEY:
+        await update.effective_message.reply_text(
+            "🤖 AI replies are not configured yet. Owner: add GROQ_API_KEY to the hosting environment."
+        )
+        return
+    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
+    histories = context.application.bot_data.setdefault("ai_histories", {})
+    history_key = (chat.id, user.id)
+    history = histories.setdefault(history_key, [])
+    context_text = ""
+    replied = msg.reply_to_message
+    if replied and replied.from_user and replied.from_user.id != context.bot.id:
+        replied_text = replied.text or replied.caption or ""
+        if replied_text:
+            context_text = f"Message being replied to: {replied_text[:1200]}\n"
+    user_content = context_text + f"{user.full_name}: {user_text[:2500]}"
+    messages = [{"role": "system", "content": AI_SYSTEM_PROMPT}]
+    messages.extend(history[-8:])
+    messages.append({"role": "user", "content": user_content})
+    try:
+        async with httpx.AsyncClient(timeout=35.0) as client:
+            response = await client.post(
+                AI_ENDPOINT,
+                headers={"Authorization": f"Bearer {AI_API_KEY}", "Content-Type": "application/json"},
+                json={"model": AI_MODEL, "messages": messages, "temperature": 0.85, "max_tokens": 220},
+            )
+            response.raise_for_status()
+            answer = response.json()["choices"][0]["message"]["content"].strip()
+        if not answer:
+            raise ValueError("AI returned an empty response")
+        history.extend([{"role": "user", "content": user_content}, {"role": "assistant", "content": answer}])
+        histories[history_key] = history[-12:]
+        await msg.reply_text(answer[:4000])
+    except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
+        LOG.warning("AI reply failed: %s", exc)
+        await msg.reply_text("😵 AI ka reply abhi nahi aa paaya. Thodi der baad try karo.")
+
+
 # ------------------------------- MESSAGE HANDLER -------------------------------
 
 async def process_message(update, context):
@@ -1300,6 +1372,16 @@ async def process_message(update, context):
 
     # Do not apply text filters to commands.
     if text.startswith("/"): return
+
+    # AI responds only to explicit bot mentions or replies to the bot.
+    if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+        try:
+            bot_user = await context.bot.get_me()
+            if message_mentions_bot(msg, bot_user.id, bot_user.username or ""):
+                await ai_reply(update, context, text)
+                return
+        except TelegramError as exc:
+            LOG.warning("Could not check bot mention: %s", exc)
 
     # Per-user rolling flood window (10 seconds).
     now = time.monotonic()
