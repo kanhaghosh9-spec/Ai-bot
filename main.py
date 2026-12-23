@@ -18,8 +18,6 @@ import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.request import Request, urlopen
-from urllib.parse import quote
 
 from telegram import Update, ChatPermissions
 from telegram.constants import ChatType
@@ -1000,72 +998,57 @@ async def warnings(update, context):
 
 # ------------------------------- SOCIAL / EXTRA COMMANDS -------------------------------
 
-WAIFU_CHARACTER_POOL = [
-    "Rem", "Zero Two", "Hinata Hyuga", "Mikasa Ackerman",
-    "Nezuko Kamado", "Nami", "Asuna Yuuki", "Sakura Haruno",
-    "Marin Kitagawa", "Mai Sakurajima", "Violet Evergarden",
-    "Emilia", "Yor Forger", "Shinobu Kocho", "Chika Fujiwara",
-]
+async def setwaifuimage(update, context):
+    """Owner sets the shared waifu image by replying to a Telegram photo."""
+    if not await require_owner(update, context):
+        return
 
-
-def fetch_waifu_data():
-    """Fetch an anime character and image, retrying temporary Jikan failures."""
-    last_error = None
-    # Jikan applies rate limits; retry with a fresh query and short backoff.
-    for attempt in range(4):
-        character_query = random.choice(WAIFU_CHARACTER_POOL)
-        api_url = (
-            "https://api.jikan.moe/v4/characters"
-            f"?q={quote(character_query)}&limit=1"
+    message = update.effective_message
+    source = message.reply_to_message
+    if not source or not source.photo:
+        await message.reply_text(
+            "Reply to a photo with /setwaifuimage [name].\n"
+            "Example: reply to your image and send /setwaifuimage Rem"
         )
-        request = Request(
-            api_url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (compatible; AiGroupBot/1.0)",
-                "Accept": "application/json",
-            },
+        return
+
+    # Telegram file_id is stored by the bot and can be reused without external APIs.
+    photo_file_id = source.photo[-1].file_id
+    waifu_name = " ".join(context.args).strip() or "Custom Waifu"
+    set_setting(0, "waifu_image", photo_file_id)
+    set_setting(0, "waifu_name", waifu_name)
+
+    # Apply the new shared image/name to existing assignments without resetting
+    # each user's 12-hour timer or bond score.
+    with connect() as con:
+        con.execute(
+            "UPDATE waifu_assignments SET waifu_name=?, photo_url=?",
+            (waifu_name, photo_file_id),
         )
-        try:
-            with urlopen(request, timeout=20) as response:
-                payload = json.loads(response.read().decode("utf-8"))
 
-            results = payload.get("data") or []
-            if not results:
-                raise ValueError(f"No Jikan result for {character_query!r}")
-
-            character = results[0]
-            name = character.get("name") or character_query
-            images = character.get("images") or {}
-            photo_url = (
-                (images.get("webp") or {}).get("large_image_url")
-                or (images.get("webp") or {}).get("image_url")
-                or (images.get("jpg") or {}).get("large_image_url")
-                or (images.get("jpg") or {}).get("image_url")
-            )
-            if not photo_url or not photo_url.startswith("https://"):
-                raise ValueError("Jikan returned no valid HTTPS profile image")
-            return name, photo_url
-        except Exception as exc:
-            last_error = exc
-            LOG.warning(
-                "Waifu API attempt %s/4 failed: %s", attempt + 1, exc
-            )
-            if attempt < 3:
-                time.sleep(2 ** attempt)
-
-    raise RuntimeError(f"Waifu API failed after 4 attempts: {last_error}")
+    await message.reply_text(
+        f"✅ Waifu image saved!\nName: {html.escape(waifu_name)}\n"
+        "All users will now see this image. Their 12-hour timer and bond stay unchanged."
+    )
 
 
 async def waifu(update, context):
     user = update.effective_user
     now = datetime.now(timezone.utc)
-    assignment = None
+    photo_file_id = get_setting(0, "waifu_image", "")
+    waifu_name = get_setting(0, "waifu_name", "Custom Waifu")
 
-    # A user's assignment is shared across groups and stays unchanged for 12 hours.
+    if not photo_file_id:
+        await update.effective_message.reply_text(
+            "🌸 Waifu image is not configured yet. Bot owner: reply to a photo with /setwaifuimage [name]."
+        )
+        return
+
+    assignment = None
     with connect() as con:
         assignment = con.execute(
             "SELECT waifu_name,photo_url,bond,assigned_at FROM waifu_assignments WHERE user_id=?",
-            (user.id,)
+            (user.id,),
         ).fetchone()
 
     if assignment:
@@ -1074,8 +1057,6 @@ async def waifu(update, context):
             if assigned_at.tzinfo is None:
                 assigned_at = assigned_at.replace(tzinfo=timezone.utc)
             if now - assigned_at < timedelta(hours=12):
-                waifu_name = assignment["waifu_name"]
-                photo_url = assignment["photo_url"]
                 bond = assignment["bond"]
             else:
                 assignment = None
@@ -1083,24 +1064,16 @@ async def waifu(update, context):
             assignment = None
 
     if not assignment:
-        try:
-            waifu_name, photo_url = await asyncio.to_thread(fetch_waifu_data)
-            bond = random.randint(1, 100)
-            with connect() as con:
-                con.execute(
-                    """INSERT INTO waifu_assignments(user_id,waifu_name,photo_url,bond,assigned_at)
-                       VALUES(?,?,?,?,?)
-                       ON CONFLICT(user_id) DO UPDATE SET
-                       waifu_name=excluded.waifu_name, photo_url=excluded.photo_url,
-                       bond=excluded.bond, assigned_at=excluded.assigned_at""",
-                    (user.id, waifu_name, photo_url, bond, now.isoformat())
-                )
-        except Exception as exc:
-            LOG.warning("Waifu request failed: %s", exc)
-            await update.effective_message.reply_text(
-                "Waifu service is unavailable right now. Please try again later."
+        bond = random.randint(1, 100)
+        with connect() as con:
+            con.execute(
+                """INSERT INTO waifu_assignments(user_id,waifu_name,photo_url,bond,assigned_at)
+                   VALUES(?,?,?,?,?)
+                   ON CONFLICT(user_id) DO UPDATE SET
+                   waifu_name=excluded.waifu_name, photo_url=excluded.photo_url,
+                   bond=excluded.bond, assigned_at=excluded.assigned_at""",
+                (user.id, waifu_name, photo_file_id, bond, now.isoformat()),
             )
-            return
 
     user_tag = f'<a href="tg://user?id={user.id}">{html.escape(user.full_name)}</a>'
     caption = (
@@ -1109,17 +1082,9 @@ async def waifu(update, context):
         f"💗 Bond: <b>{bond}/100</b>\n"
         "⏳ Your waifu refreshes in 12 hours."
     )
-    try:
-        await update.effective_message.reply_photo(
-            photo=photo_url,
-            caption=caption,
-            parse_mode="HTML"
-        )
-    except TelegramError as exc:
-        LOG.warning("Could not send waifu profile photo: %s", exc)
-        await update.effective_message.reply_text(
-            caption, parse_mode="HTML", disable_web_page_preview=False
-        )
+    await update.effective_message.reply_photo(
+        photo=photo_file_id, caption=caption, parse_mode="HTML"
+    )
 
 
 async def marry(update, context):
@@ -1321,7 +1286,8 @@ COMMANDS = {
     "killtop": killtop, "allhistory": allhistory,
     "ban": ban, "kick": kick, "mute": mute, "unmute": unmute,
     "unban": unban, "warn": warn, "warnings": warnings,
-    "waifu": waifu, "marry": marry, "marriages": marriages,
+    "waifu": waifu, "setwaifuimage": setwaifuimage,
+    "marry": marry, "marriages": marriages,
     "addcoins": addcoins,
 }
 
