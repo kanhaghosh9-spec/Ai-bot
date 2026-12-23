@@ -2152,7 +2152,7 @@ async def read_whisper(update, context):
 
 
 SOCIAL_MEDIA_KEYS = {"kiss":"kissmedia", "hug":"hugmedia", "slap":"slapmedia",
-                     "punch":"punchmedia", "bite":"bitemedia", "murder":"murdermedia"}
+                     "punch":"punchmedia", "bite":"bitemedia", "murder":"murdermedia", "marry":"marrymedia" }
 SOCIAL_LINES = {
     "kiss":"💋 {a} sends a friendly kiss to {b}.", "hug":"🫂 {a} gives {b} a hug.",
     "slap":"🖐️ {a} playfully slaps {b}.", "punch":"🥊 {a} playfully punches {b}.",
