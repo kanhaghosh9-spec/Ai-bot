@@ -1,3 +1,4 @@
+
 """Telegram group bot - consolidated main.py
 Requires: python-telegram-bot==21.10
 Environment: BOT_TOKEN (required), OWNER_ID (default 7782541493)
@@ -92,6 +93,11 @@ def setup_db():
             bond INTEGER NOT NULL,
             assigned_at TEXT NOT NULL,
             PRIMARY KEY(chat_id, user_id));
+        CREATE TABLE IF NOT EXISTS daily_kill_victims(
+            chat_id INTEGER NOT NULL,
+            victim_id INTEGER NOT NULL,
+            killed_on TEXT NOT NULL,
+            PRIMARY KEY(chat_id, victim_id, killed_on));
         """)
 
 
@@ -759,66 +765,131 @@ async def is_protected(chat_id, user_id):
 
 
 async def kill(update, context):
-    # A harmless in-chat game command available to group members.
+    # In-chat game action: target must be the replied-to group member.
     chat_id, killer = update.effective_chat.id, update.effective_user
-    target = await get_target_user(update, context)
-    if target is None:
-        with connect() as con:
-            rows = con.execute(
-                "SELECT user_id FROM members WHERE chat_id=? AND user_id!=?",
-                (chat_id, killer.id)
-            ).fetchall()
-        candidates = []
-        for row in rows:
-            uid = row["user_id"]
-            try:
-                member = await context.bot.get_chat_member(chat_id, uid)
-                if member.status in ("left", "kicked") or member.user.is_bot:
-                    continue
-                if member.status in ("administrator", "creator") and uid != OWNER_ID:
-                    continue
-                candidates.append(member.user)
-            except TelegramError:
-                continue
-        # Owner can be selected as a target only if they are not a group admin.
-        if not candidates:
-            await update.effective_message.reply_text("No eligible tracked players found.")
-            return
-        target = random.choice(candidates)
+    msg = update.effective_message
+    if not msg.reply_to_message or not msg.reply_to_message.from_user:
+        await msg.reply_text("Reply to a member's message with /kill to target them.")
+        return
 
+    target = msg.reply_to_message.from_user
     if target.id == killer.id:
-        await update.effective_message.reply_text("You cannot target yourself!")
+        await msg.reply_text("You cannot target yourself!")
         return
     if target.is_bot:
-        await update.effective_message.reply_text("🤖 Bots cannot be targeted.")
+        await msg.reply_text("🤖 Bots cannot be targeted.")
         return
 
     try:
         target_member = await context.bot.get_chat_member(chat_id, target.id)
     except TelegramError:
-        await update.effective_message.reply_text("I cannot verify that player in this group.")
+        await msg.reply_text("I cannot verify that player in this group.")
         return
     if target_member.status in ("left", "kicked"):
-        await update.effective_message.reply_text("That player is not in this group.")
+        await msg.reply_text("That player is not in this group.")
         return
-    if target_member.status in ("administrator", "creator") and target.id != OWNER_ID:
-        await update.effective_message.reply_text("🛡️ Group admins cannot be targeted by /kill.")
+    if target_member.user.is_bot:
+        await msg.reply_text("🤖 Bots cannot be targeted.")
         return
-    if await is_protected(chat_id, target.id):
-        await update.effective_message.reply_text(f"🛡️ {target.full_name} is protected for now!")
+    # Group admins can be targeted in this game. The bot owner is
+    # protected only when /protection is set to on.
+    if target.id == OWNER_ID:
+        if get_setting(chat_id, "owner_protection", "on") == "on":
+            await msg.reply_text("🛡️ Bot owner protection is ON.")
+            return
+    elif await is_protected(chat_id, target.id):
+        await msg.reply_text(f"🛡️ {html.escape(target.full_name)} is protected for now!", parse_mode="HTML")
         return
 
-    reward = random.randint(150, 200)
-    ensure_economy(chat_id, killer.id)
+    # Calendar-day cooldown uses India Standard Time; resets at 12:00 AM IST.
+    ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+    today = ist_now.date().isoformat()
     with connect() as con:
+        already = con.execute(
+            "SELECT 1 FROM daily_kill_victims WHERE chat_id=? AND victim_id=? AND killed_on=?",
+            (chat_id, target.id, today)
+        ).fetchone()
+        if already:
+            await msg.reply_text("Victim Already Dead 🥀😍")
+            return
+        con.execute(
+            "INSERT INTO daily_kill_victims(chat_id,victim_id,killed_on) VALUES(?,?,?)",
+            (chat_id, target.id, today)
+        )
+        reward = random.randint(150, 200)
+        con.execute("INSERT OR IGNORE INTO economy(chat_id,user_id) VALUES(?,?)", (chat_id, killer.id))
         con.execute(
             "UPDATE economy SET kills=kills+1, coins=coins+? WHERE chat_id=? AND user_id=?",
             (reward, chat_id, killer.id)
         )
-    await update.effective_message.reply_text(
+
+    await msg.reply_text(
         f"💀 {html.escape(killer.first_name)} knocked out {html.escape(target.first_name)}!\n"
         f"🏆 Reward: +{reward} coins\n💰 Balance: {balance_of(chat_id, killer.id)} coins",
         parse_mode="HTML"
+    )
+
+
+async def tax(update, context):
+    if not await require_owner(update, context):
+        return
+    msg = update.effective_message
+    if not msg.reply_to_message or not msg.reply_to_message.from_user:
+        await msg.reply_text("Reply to a member's message: /tax <amount>")
+        return
+    if len(context.args) != 1 or not context.args[0].isdigit() or int(context.args[0]) <= 0:
+        await msg.reply_text("Usage: /tax <positive_amount>")
+        return
+
+    target = msg.reply_to_message.from_user
+    if target.is_bot or target.id == context.bot.id:
+        await msg.reply_text("🤖 Bots cannot be taxed.")
+        return
+    amount = int(context.args[0])
+    chat_id = update.effective_chat.id
+    ensure_economy(chat_id, target.id)
+    with connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT coins FROM economy WHERE chat_id=? AND user_id=?", (chat_id, target.id)).fetchone()
+        current = row["coins"] if row else 0
+        if current < amount:
+            con.rollback()
+            await msg.reply_text(f"❌ {html.escape(target.full_name)} has only {current} coins.", parse_mode="HTML")
+            return
+        con.execute("UPDATE economy SET coins=coins-? WHERE chat_id=? AND user_id=?", (amount, chat_id, target.id))
+        con.commit()
+    await msg.reply_text(
+        f"🧾 Tax collected from {html.escape(target.full_name)}: {amount} coins\n"
+        f"💰 Remaining balance: {current - amount} coins",
+        parse_mode="HTML"
+    )
+
+
+async def protection(update, context):
+    """Bot-owner-only switch controlling whether /kill can target the owner."""
+    if not await require_owner(update, context):
+        return
+
+    chat_id = update.effective_chat.id
+    if not context.args:
+        current = get_setting(chat_id, "owner_protection", "on")
+        await update.effective_message.reply_text(
+            f"🛡️ Bot owner protection is {current.upper()}.\\n"
+            "Use /protection on or /protection off."
+        )
+        return
+
+    value = parse_yes_no(context.args[0])
+    if value is None or len(context.args) != 1:
+        await update.effective_message.reply_text("Usage: /protection on OR /protection off")
+        return
+
+    set_setting(chat_id, "owner_protection", value)
+    status = "enabled" if value == "on" else "disabled"
+    await update.effective_message.reply_text(
+        f"🛡️ Bot owner protection {status}. "
+        + ("You cannot be targeted by /kill." if value == "on"
+           else "You can now be targeted by /kill.")
     )
 
 
@@ -1314,7 +1385,7 @@ COMMANDS = {
     "clearflood": clearflood,
     "promote": promote, "demote": demote, "adminlist": adminlist,
     "admincache": admincache, "anonadmin": anonadmin, "adminerror": adminerror,
-    "dice": dice, "kill": kill, "bal": bal, "protect": protect,
+    "dice": dice, "kill": kill, "tax": tax, "bal": bal, "protect": protect, "protection": protection,
     "killtop": killtop, "allhistory": allhistory,
     "ban": ban, "kick": kick, "mute": mute, "unmute": unmute,
     "unban": unban, "warn": warn, "warnings": warnings,
