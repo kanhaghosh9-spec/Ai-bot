@@ -5,3 +5,6 @@ Pillow>=10.0,<12
 yt-dlp[default]>=2025.1.15
 gallery-dl
 geonamescache
+pyrogram
+tgcrypto
+py-tgcalls
