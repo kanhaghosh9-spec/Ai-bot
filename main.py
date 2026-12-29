@@ -4285,7 +4285,16 @@ async def music_startup(app):
         return
     try:
         from pyrogram import Client
-        from pytgcalls import PyTgCalls, filters as call_filters
+import pyrogram.errors as pyrogram_errors
+
+# PyTgCalls compatibility fix
+if hasattr(pyrogram_errors, "GroupCallForbidden"):
+    pyrogram_errors.GroupcallForbidden = pyrogram_errors.GroupCallForbidden
+
+if hasattr(pyrogram_errors, "GroupCallInvalid"):
+    pyrogram_errors.GroupcallInvalid = pyrogram_errors.GroupCallInvalid
+
+from pytgcalls import PyTgCalls, filters as call_filters
         MUSIC_CLIENT = Client("music_assistant", api_id=int(api_id), api_hash=api_hash, session_string=session,
                               in_memory=True, no_updates=True)
         MUSIC_CALLS = PyTgCalls(MUSIC_CLIENT)
