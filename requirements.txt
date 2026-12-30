@@ -2,7 +2,7 @@ python-telegram-bot>=22.5,<23
 httpx>=0.27,<1
 gTTS>=2.5,<3
 Pillow>=10.0,<12
-yt-dlp[default]>=2025.1.15
+yt-dlp[default]>=2026.12.12
 gallery-dl
 geonamescache
 pyrogrammod>=2.1.2
