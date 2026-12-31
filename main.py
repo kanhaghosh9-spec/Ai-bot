@@ -4621,7 +4621,13 @@ async def music_startup(app):
         MUSIC_CALLS = PyTgCalls(MUSIC_CLIENT)
         MUSIC_CALLS.on_update(call_filters.stream_end())(music_stream_ended)
         await MUSIC_CLIENT.start()
-        MUSIC_CLIENT.add_handler(PyrogramMessageHandler(_music_source_message_handler, filters.private & filters.incoming), group=0)
+        MUSIC_CLIENT.add_handler(
+    PyrogramMessageHandler(
+        _music_source_message_handler,
+        pyro_filters.private & pyro_filters.incoming
+    ),
+    group=0
+        )
         await MUSIC_CALLS.start()
         LOG.info("VC music assistant connected")
     except Exception:
